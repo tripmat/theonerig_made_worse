@@ -320,6 +320,8 @@ class RecordMaster(list):
             frame_times.append(seq._frame_time)
             for name, dChunk_l in seq:
                 dc = dChunk_l[0]
+                if dc.attrs.get("not_in_time"): #Like the spike templates
+                    continue
                 if name not in groups[dc.group]:
                     groups[dc.group].append(name)
 
@@ -339,6 +341,8 @@ class RecordMaster(list):
         for i, seq in enumerate(self._sequences):
             fr_ratio = frametime_ratios[i]
             for name, dChunk_l in seq:
+                if name not in y_pos_dict:
+                    continue
                 y_pos = y_pos_dict[name]
                 for dChunk in dChunk_l:
                     pos = dChunk.idx + cursor

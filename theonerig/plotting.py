@@ -6,7 +6,8 @@ __all__ = ['DEFAULT_COLORS', 'plot_2d_fit', 'plot_tSTA_fit', 'plot_chirpam_fit',
            'plot_spike_amplitudes','plot_spike_amplitudes_kilo', 'plot_calcium_trace', 'plot_stim_epochs_to_ephy', 'plot_stim_epochs_to_calcium',
            'plot_cell_spatial', 'plot_stim_recap_table', 'plot_composed_A_masks', 'plot_sta_positions', 'plot_2d_sta',
            'plot_dome_flat', 'plot_dome_checker', 'plot_omitted_response', 'plot_sta_pixelcorr', 'plot_svd',
-           'plot_nonlin', 'plot_crosscorr_spikes_behav', 'configure_pyplot_recap', 'plot_recap_vivo_ephy',"plot_recap_vivo_ephy_kilo",
+           'plot_nonlin', 'plot_crosscorr_spikes_behav', 'plot_eye_events', 'configure_pyplot_recap', 'plot_recap_vivo_ephy',"plot_recap_vivo_ephy_kilo",
+           'plot_recap_from_reM',
            'plot_recap_vivo_calcium', 'plot_recap_vitro_ephy', 'plot_recap_vivo_ephy_dome',
            'plot_recap_vivo_ephy_corr_behav', 'plot_recap_wholeField', 'plot_recap_wholeField_dome',
            'plot_recap_wholeField_vitroHiroki']
@@ -15,7 +16,7 @@ __all__ = ['DEFAULT_COLORS', 'plot_2d_fit', 'plot_tSTA_fit', 'plot_chirpam_fit',
 import matplotlib.pyplot as plt
 from matplotlib import gridspec
 from matplotlib.backends.backend_pdf import PdfPages
-from matplotlib.patches import Ellipse
+from matplotlib.patches import Ellipse, Patch
 import seaborn as sns
 import pandas as pd
 import numpy as np
@@ -23,6 +24,7 @@ import scipy.ndimage as ndimage
 from cmath import *
 
 from .core import *
+from .events import *
 from .processing import *
 from .utils import *
 from .modelling import *
@@ -1286,6 +1288,78 @@ def plot_crosscorr_spikes_behav(behav, corr_behav_lag, p_value_peak, offset_peak
     return ax
 
 # Cell
+#Names and colors of the stimuli in the plots of the eye events
+STIM_LABELS = {"checkerboard":"Checkerboard", "fullfield_flicker":"FFF", "chirp_freq_epoch":"FM", "chirp_am":"AM",
+               "ommited_stimulus":"OSR", "moving_gratings":"Gratings"}
+STIM_COLORS = {"checkerboard":"#257de0", "chirp_freq_epoch":"#f47230", "chirp_am":"#00b894", "ommited_stimulus":"#f2a600",
+               "moving_gratings":"#ee7fac", "fullfield_flicker":"#008a17", "no_stim":"#b5b5b5"}
+
+def plot_eye_events(reM, cluster, window=.5, bin_s=.02, gs=None):
+    """
+    Plot the responses of a cell to the saccades and the blinks of the record, from its single spikes. For each type of event: the
+    raster, with one line per event in the order of the record, and the mean firing rate with its standard error.
+    The blinks are aligned to the first and to the last frame without pupil, and the time between the two is shaded. The
+    squares next to the raster are the stimulus on the screen.
+
+    params:
+        - reM: RecordMaster with the streams of events.add_spikes and events.add_events
+        - cluster: Cluster id of the cell
+        - window: Time to plot before and after the events, in seconds
+        - bin_s: Duration of the bins of the firing rate, in seconds
+        - gs: gridspec.GridSpec of a matplotlib figure. If None, a new figure is created.
+
+    return:
+        - The list of axis of the plot
+    """
+    panels = [(name, align, title) for name, align, title in [("saccades", "sample", "Saccades"), ("blinks", "sample", "Blinks, pupil lost"),
+                                                              ("blinks", "sample_end", "Blinks, pupil back")] if name in reM[0].keys()]
+    if gs is None:
+        fig = plt.figure(figsize=(12,8))
+        gs  = gridspec.GridSpec(1, 1)[0]
+    else:
+        fig = plt.gcf()
+    grid = gridspec.GridSpecFromSubplotSpec(3, len(panels), subplot_spec=gs, height_ratios=[10,5,2.6], wspace=.2, hspace=.08)
+    spike_times, sampling_rate = get_spikes(reM, cluster), reM["spike_times"][0].attrs["sampling_rate"]
+    axes, stims = [], []
+    for i, (name, align, title) in enumerate(panels):
+        events = get_events(reM, name)
+        zero   = events[align]
+        raster = event_raster(spike_times, zero, window, window, sampling_rate)
+        stims.extend(events["stimulus"])
+
+        ax = fig.add_subplot(grid[0,i])
+        if name=="blinks":
+            ax.barh(range(len(events)), (events["sample_end"]-events["sample"])/sampling_rate, left=(events["sample"]-zero)/sampling_rate,
+                    height=1, color="#e3e3e3", linewidth=0)
+        ax.eventplot(raster, colors="black", linelengths=.85, linewidths=.7)
+        ax.scatter([-1.045*window]*len(events), range(len(events)), c=[STIM_COLORS.get(s, "black") for s in events["stimulus"]],
+                   marker="s", s=min(26, 1500/max(len(events), 1)), linewidth=0, clip_on=False)
+        ax.set(xlim=(-window,window), ylim=(len(events)-.5,-.5), xticklabels=[], yticks=[])
+        ax.set_title(title+", n="+str(len(events)), fontsize=12)
+
+        rate_ax = fig.add_subplot(grid[1,i])
+        time, mean, sem = event_psth(raster, window, window, bin_s)
+        rate_ax.fill_between(time, mean-sem, mean+sem, color="#c9c9c9", linewidth=0)
+        rate_ax.plot(time, mean, color="black", linewidth=1.4)
+        rate_ax.set(xlim=(-window,window), ylim=(0, 1.05*np.nanmax([*mean, *(mean+sem), 1])))
+        rate_ax.set_xlabel("Time (s)", fontsize=11)
+        if i==0:
+            rate_ax.set_ylabel("spikes/s", fontsize=11)
+        for a in [ax, rate_ax]:
+            a.axvline(0, color="red", linewidth=.9)
+            a.tick_params(labelsize=10)
+            a.spines["top"].set_visible(False)
+            a.spines["right"].set_visible(False)
+        ax.spines["left"].set_visible(False)
+        axes.extend([ax, rate_ax])
+
+    legend_ax = fig.add_subplot(grid[2,:])
+    legend_ax.axis("off")
+    legend_ax.legend(handles=[Patch(color=STIM_COLORS.get(s, "black"), label=STIM_LABELS.get(s, s)) for s in [*STIM_COLORS, *sorted(set(stims)-set(STIM_COLORS))]
+                              if s in stims], ncol=8, loc="lower center", frameon=False, fontsize=11, handlelength=1, columnspacing=1.3)
+    return axes
+
+# Cell
 def configure_pyplot_recap(small_size=14, medium_size=18, bigger_size=24):
     """
     Set the fontsize and other style of matplotlib and seaborn for the recap plots.
@@ -1452,7 +1526,7 @@ def plot_recap_vivo_ephy(title_dict, reM, phy_dict, cluster_ids, df_stim, cell_d
 def plot_recap_vivo_ephy_kilo(title_dict, reM, phy_dict, cluster_ids, df_stim, cell_db_ids=None,
                          checkerboard=None, fullfield_fl=None, fl_bars=None, chirp_am=None,
                          chirp_fm=None, moving_gratings=None, water=None,
-                         export_path="./recap_plot.pdf"):
+                         export_path="./recap_plot.pdf", eye_events=False):
     
     """
     Plot the recap pdf of in vivo electrophy records for spike sorting run with Kilosort2.
@@ -1471,8 +1545,9 @@ def plot_recap_vivo_ephy_kilo(title_dict, reM, phy_dict, cluster_ids, df_stim, c
         - chirp_fm: Same as chirp_am but for a chirp_fm stimulus
         - moving_gratings: The dict of response obtained from `utils.group_direction_response`
         - water: A matrix of STA of cells to the water stimulus of shape (n_cell, 16, height, width)
-        - prova
         - export_path: The path for a pdf file to be exported. If None, the plot is displayed.
+        - eye_events: Flag to plot the responses to the saccades and blinks saved in reM (see the module events). They take
+            the place of the flickering bars.
     """
     print("Generating the recap plot")
     configure_pyplot_recap()
@@ -1589,6 +1664,9 @@ def plot_recap_vivo_ephy_kilo(title_dict, reM, phy_dict, cluster_ids, df_stim, c
                 pval_bars = np.min(pval_bars[pval_bars!=0])
                 fl_bars_ax = fig.add_subplot(gs[21:,:12])
                 plot_fl_bars(fl_bars[0][reM_cell_idx], pval=pval_bars, ax=fl_bars_ax)
+            #Saccades and blinks
+            elif eye_events:
+                plot_eye_events(reM, cluster, gs=gs[21:,:12])
 
             #Moving gratings
             if moving_gratings is not None:
@@ -1603,6 +1681,23 @@ def plot_recap_vivo_ephy_kilo(title_dict, reM, phy_dict, cluster_ids, df_stim, c
     sns.set()
     plt.rcdefaults()
     print()
+
+# Cell
+def plot_recap_from_reM(reM, export_path="./recap_plot.pdf", cluster_ids=None):
+    """
+    Plot the recap pdf of an in vivo electrophy record using only its RecordMaster. All the responses are computed from the single
+    spikes, and the saccades and blinks are added if the RecordMaster has them.
+
+    params:
+        - reM: RecordMaster with the streams of events.add_spikes
+        - export_path: The path for a pdf file to be exported.
+        - cluster_ids: A list of the cluster ids to plot. If None, all the good clusters.
+    """
+    phy_dict = get_phy_dict(reM)
+    plot_recap_vivo_ephy_kilo(title_dict=reM["spike_times"][0].attrs["title_dict"], reM=reM, phy_dict=phy_dict,
+                              cluster_ids=phy_dict["good_clusters"] if cluster_ids is None else cluster_ids, df_stim=stim_recap_df(reM),
+                              export_path=export_path, eye_events=any(name in reM[0].keys() for name in ["saccades", "blinks"]),
+                              **get_spike_responses(reM))
 
 # Cell
 def plot_recap_vivo_calcium(title_dict, reM, A_matrix, cell_traces, df_stim, cell_indexes=None, cell_db_ids=None,
