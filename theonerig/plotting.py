@@ -297,9 +297,9 @@ def plot_ds_wheel(ds_dict, cell_idx, ax=None, arrow_params={"width":.13,
 
     x_uplim = ax.get_ylim()[1]
     arrow_params["head_length"] = best_di[0]*x_uplim/6
-    ds_arrow = ax.arrow(best_di[1], x_uplim/500, 0,  best_di[0]*x_uplim, label="Best DI", facecolor='tab:purple', **arrow_params)
+    ds_arrow = ax.arrow(best_di[1], x_uplim/500, 0,  best_di[0]*x_uplim, facecolor='tab:purple', **arrow_params)
     arrow_params["head_length"] = best_oi[0]*x_uplim/6
-    os_arrow = ax.arrow(best_oi[1], x_uplim/500, 0,  best_oi[0]*x_uplim, label="Best OI", facecolor='tab:green', **arrow_params)
+    os_arrow = ax.arrow(best_oi[1], x_uplim/500, 0,  best_oi[0]*x_uplim, facecolor='tab:green', **arrow_params)
     legend_obj, legend_label = ax.get_legend_handles_labels()
     #For double legend box, need to add manually the artist for the first legend
     first_legend = ax.legend(legend_obj, legend_label, loc=(-.1,-.16))
@@ -444,8 +444,8 @@ def plot_chirp(stim_inten, spike_bins, smooth=True, n_repeats=None, frame_rate=6
         repeat_df = pd.DataFrame(list(zip(np.linspace(0,len_/frame_rate,len_),
                                           [str(i)]*len_,
                                           repeat_am)), columns=["timepoint","repeat","signal"])
-        df = df.append(repeat_df, ignore_index=True)
-    g = sns.lineplot(x="timepoint", y="signal", data=df, ax=ax, n_boot=100, color="black") #Small n_boot to speed_up plotting
+        df = pd.concat([df, repeat_df], ignore_index=True)
+    g = sns.lineplot(x="timepoint", y="signal", data=df, ax=ax, n_boot=100, seed=0, color="black") #Small n_boot to speed_up plotting
                                                                             # (default n_boot=10000)
 
     min_val, max_val = ax.get_ylim()

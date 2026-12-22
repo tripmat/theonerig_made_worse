@@ -638,7 +638,7 @@ def import_record(path):
                             fill = v
                         elif k == "__group":
                             group = v
-                    dchunk = DataChunk(data=data[:], idx=idx, group=group)
+                    dchunk = DataChunk(data=data[:], idx=idx, group=group, fill=fill)
                     dchunk.attrs = attrs
                     dchunk_l.append(dchunk)
 
