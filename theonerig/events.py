@@ -1,5 +1,5 @@
 """
-Single spikes, saccades and blinks in the record master.
+Single spikes, saccades, blinks and trials of the stimuli in the record master.
 
 A RecordMaster has one row per frame of `main_tp`, but spikes, saccades and blinks happen between the
 frames. Here each of them is stored on the row of the frame it falls in, with its exact time as the
@@ -11,6 +11,7 @@ In the synchronisation notebook, once reM["S_matrix"] is set:
     add_spikes(reM, phy_dict, good_clusters, title_dict)
     add_events(reM, "saccades", detect_saccades(ellipses, fps), cam_tp)
     add_events(reM, "blinks", detect_blinks(ellipses, fps), cam_tp)
+    add_events(reM, "osr_trials", detect_trials(reM, "ommited_stimulus", marker))   #The other stimuli are in TRIALS
     export_record(path, reM)
 
 From there on, the h5 file is all that is needed:
@@ -18,13 +19,15 @@ From there on, the h5 file is all that is needed:
     reM = import_record(path)
     get_spikes(reM, 5)                             #All the spike times of cluster 5
     get_events(reM, "saccades")                    #Dataframe with one row per saccade
+    get_events(reM, "osr_trials")                  #Dataframe with one row per flash train, without the ones to discard
     plot_recap_from_reM(reM, "cell_summary.pdf")   #In theonerig.plotting
 
 These functions work on the first sequence of the RecordMaster.
 """
 
 __all__ = ['add_spikes', 'add_events', 'get_spikes', 'get_events', 'get_phy_dict', 'get_stim_spike_counts',
-           'get_spike_responses', 'event_raster', 'event_psth', 'detect_saccades', 'detect_blinks']
+           'get_spike_responses', 'get_osr_responses', 'event_raster', 'event_psth', 'detect_saccades', 'detect_blinks',
+           'find_stim_start', 'detect_trials', 'TRIALS', 'add_waveforms', 'get_waveforms']
 
 import numpy as np
 import pandas as pd
@@ -32,6 +35,10 @@ import pandas as pd
 from .core import DataChunk
 from .processing import process_sta_batch, direction_selectivity
 from .utils import group_direction_response
+
+
+#Name of the stream with the trials of each stimulus, and with the time when they were really shown
+TRIALS = {"ommited_stimulus":"osr_trials", "moving_gratings":"gratings_trials", "chirp_am":"am_trials", "chirp_freq_epoch":"fm_trials"}
 
 
 def _set_stream(reM, name, datachunk, **attrs):
@@ -196,7 +203,9 @@ def get_phy_dict(reM):
 def get_stim_spike_counts(reM, stim_name):
     """
     Retrieve a stimulus and the number of spikes of the good clusters during each of its frames, counted on the
-    single spikes. It is what a Data_Pipe gives with S_matrix.
+    single spikes. It is what a Data_Pipe gives with S_matrix. If the reM has the trials of the stimulus (see `detect_trials`), the
+    spikes are counted when each trial was really shown. The repeats of the chirps with a wrong frame are left out, but not the
+    gratings, where some frames more do not matter for the number of spikes and all the directions need the same number of trials.
 
     params:
         - reM: RecordMaster made with `add_spikes`
@@ -206,9 +215,17 @@ def get_stim_spike_counts(reM, stim_name):
         - Dictionnary of stim_inten, of shape (t, ...), and spike_counts, of shape (t, n_cell)
     """
     slice_ = reM[0].get_slice(stim_name)[0]
-    edges  = _frame_edges(reM)[slice_.start:slice_.stop+1]
-    counts = [np.diff(np.searchsorted(times, edges)) for times in get_spikes(reM).values()]
-    return {"stim_inten":np.array(reM[stim_name][0][slice_]), "spike_counts":np.array(counts, dtype=float).T}
+    stim   = np.array(reM[stim_name][0][slice_])
+    frames = np.arange(slice_.start, slice_.stop)
+    if stim_name!="ommited_stimulus" and TRIALS.get(stim_name) in reM[0].keys():
+        trials = get_events(reM, TRIALS[stim_name], valid_only=False)
+        frames = (trials["frame"].to_numpy()[:,None] + np.arange(len(stim)//len(trials))).ravel()
+        if stim_name!="moving_gratings":
+            valid        = np.repeat(trials["valid"].to_numpy()==1, len(stim)//len(trials))
+            stim, frames = stim[valid], frames[valid]
+    edges  = _frame_edges(reM)
+    counts = [np.searchsorted(times, edges[frames+1]) - np.searchsorted(times, edges[frames]) for times in get_spikes(reM).values()]
+    return {"stim_inten":stim, "spike_counts":np.array(counts, dtype=float).T}
 
 
 def get_spike_responses(reM, Hw=16, n_repeat=5):
@@ -235,6 +252,38 @@ def get_spike_responses(reM, Hw=16, n_repeat=5):
             responses[key] = direction_selectivity(group_direction_response(data["stim_inten"], data["spike_counts"], n_repeat))
         else:
             responses[key] = (data["stim_inten"], data["spike_counts"])
+    return responses
+
+
+def get_osr_responses(reM, cluster, before=20, after=40):
+    """
+    Align the spikes of a cell to the end of the flash trains of the omitted stimulus. The trains to discard are left out.
+
+    params:
+        - reM: RecordMaster with the streams of `add_spikes` and the events "osr_trials" (see `detect_trials`)
+        - cluster: Cluster id of the cell
+        - before: Number of frames before the first flash
+        - after: Number of frames after the last flash
+
+    return:
+        - Dictionnary with a key (n_flashes, polarity) for each type of train, where polarity is 1 for ON flashes and -1 for OFF
+            flashes. The values are dictionnaries of:
+                - raster: List with the spike times of each train, in seconds from the end of the last flash
+                - counts: Number of spikes in each frame, of shape (n_train, n_frame)
+                - time: Center of the frames, in seconds from the end of the last flash
+    """
+    trials    = get_events(reM, "osr_trials")
+    edges     = _frame_edges(reM)
+    times     = get_spikes(reM, cluster)
+    counts    = np.diff(np.searchsorted(times, edges))
+    rate      = reM["spike_times"][0].attrs["sampling_rate"]
+    responses = {}
+    for key, group in trials.groupby(["n_flashes", "polarity"]):
+        rows  = [(first-before, np.searchsorted(edges, end)+after, end) for first, end in zip(group["frame"], group["sample_end"])]
+        start = rows[0][0] - rows[0][1] + after
+        responses[key] = {"raster":[(times[(times>=edges[a]) & (times<edges[z])]-end)/rate for a, z, end in rows],
+                          "counts":np.array([counts[a:z] for a, z, _ in rows]),
+                          "time":(np.arange(start, after)+.5)*np.median(np.diff(edges))/rate}
     return responses
 
 
@@ -405,3 +454,179 @@ def detect_blinks(ellipses, fps, max_gap=1/3, min_open=1):
 
     return pd.DataFrame({"camera_frame":first, "camera_frame_end":last, "lost_frames":stop-start,
                          "closures":np.array(closures, dtype=int), "valid":np.array(valid, dtype=int)})
+
+
+def find_stim_start(reM, stim_name, marker, search=12000):
+    """
+    Find the frame where a stimulus starts, from the barcode shown before it.
+
+    During the synchronisation a stimulus is searched around the time written in the QDSpy log. If the clocks of the two computers
+    differ too much, the real start is out of reach and the most similar part of the marker is taken instead. It can look perfect:
+    the marker of the moving gratings is the same every 5 gratings. Only the barcode tells the real start.
+
+    params:
+        - reM: RecordMaster with the stimulus and the stream "signals"
+        - stim_name: Name of the stimulus
+        - marker: Planned marker of the whole stimulus, barcode included: `unpack_stim_npy(stim_folder, md5)[1]`
+        - search: Number of frames to search before and after the stream, when the barcode is not where it should be
+
+    return:
+        - Frame of the first image after the barcode. This is the start of the stream if the synchronisation was right.
+    """
+    stim    = reM[0]._data_dict[stim_name][0]
+    barcode = np.array(marker)[:int(stim.attrs["first_frame_id"])]
+    shown   = np.array(reM["signals"][0])
+
+    def match(start):
+        return np.mean(shown[start-len(barcode):start]==barcode) if len(barcode)<=start<=len(shown) else 0
+
+    if match(stim.idx)>.8: #Some levels can be misread
+        return stim.idx
+    starts = np.arange(max(stim.idx-search, 0), min(stim.idx+search, len(shown)))
+    found  = starts[[match(start)>.95 for start in starts]]
+    if len(found)!=1:
+        raise ValueError("The barcode of "+stim_name+" was not found around the frame "+str(stim.idx))
+    return int(found[0])
+
+
+def _first_shown(shown, planned, max_delay=30, misread=3):
+    """
+    Find when each planned image came on the screen, by comparing the marker that was recorded with the planned one.
+
+    Among all the ways to go through the planned images, take the cheapest one. A frame where the image before stays on the screen
+    costs 1, an image that is never shown costs 1, and a frame where the marker has not the level of the image costs `misread`. This
+    must be more than 2: when the computer is too slow each image stays for two frames and the next one is dropped, so that
+    one frame in two is different from the plan.
+
+    params:
+        - shown: Marker recorded, from the first image of the stimulus
+        - planned: Planned marker, one level per image
+        - max_delay: Highest number of frames between the planned position of an image and the real one
+        - misread: Cost of a frame with a wrong level
+
+    return:
+        - Position in `shown` of each planned image, or of the next one if it was dropped, and number of frames with a wrong level
+    """
+    n = len(planned)
+    if np.array_equal(shown[:n], planned):
+        return np.arange(n), 0
+
+    #state: number of frames of delay of the image on the screen, plus max_delay
+    n_frame, n_state = n+max_delay, 2*max_delay+1
+    states = np.arange(n_state)
+    shown  = np.append(shown[:n_frame], np.full(max(0, n_frame-len(shown)), -1))
+    levels = np.concatenate([np.full(max_delay, -2), planned, np.full(n_state, -3)]) #Before and after the stimulus
+    wrong  = np.array([(levels[t+2*max_delay-states]!=shown[t]) & (levels[t+2*max_delay-states]!=-3) for t in range(n_frame)])
+    cost   = np.full((n_frame, n_state), np.inf)
+    cost[0, max_delay] = misread*wrong[0, max_delay]
+    for t in range(1, n_frame):
+        before      = cost[t-1]
+        cost[t]     = before #The next image
+        cost[t,1:]  = np.minimum(cost[t,1:], before[:-1]+1) #The same image again
+        dropped     = np.minimum.accumulate((before+states)[::-1])[::-1] - states
+        cost[t,:-1] = np.minimum(cost[t,:-1], dropped[1:]+1) #One image or more are dropped
+        cost[t]    += misread*wrong[t]
+
+    state = np.empty(n_frame, dtype=int)
+    state[-1] = np.argmin(cost[-1])
+    for t in range(n_frame-1, 0, -1):
+        step = np.where(states>=state[t], states-state[t], 1)
+        step[:max(0, state[t]-1)] = n_frame #A delay grows by one frame at a time
+        state[t-1] = np.lexsort((step, cost[t-1]+step))[0]
+    images = np.arange(n_frame) - (state-max_delay)
+    return np.searchsorted(images, np.arange(n)), int(np.sum(wrong[np.arange(n_frame), state]))
+
+
+def detect_trials(reM, stim_name, marker):
+    """
+    Find when each trial of a stimulus was really shown, and which trials to discard.
+
+    The chirps, the moving gratings and the omitted stimulus are stored as planned, but the screen sometimes repeats a frame or
+    drops one, and what follows comes at another time. The marker read by the photodiode, in the stream "signals", tells when. Only
+    the times of the trials are corrected: the spikes, the saccades and the other stimuli are on the same clock and must not be moved.
+
+    params:
+        - reM: RecordMaster with the stimulus and the stream "signals"
+        - stim_name: "ommited_stimulus", "moving_gratings", "chirp_am" or "chirp_freq_epoch"
+        - marker: Planned marker of the whole stimulus, barcode included: `unpack_stim_npy(stim_folder, md5)[1]`
+
+    return:
+        - Dataframe with one row per trial, for `add_events(reM, TRIALS[stim_name], trials)`. A trial is a flash train of the omitted
+        stimulus, a moving grating without the gray screen after it, or a repeat of a chirp:
+            - sample: First frame of the trial, on the clock of main_tp
+            - sample_end: First frame after the trial. It is the time zero of the omitted stimulus response.
+            - n_flashes, polarity: Of a flash train. The polarity is 1 for ON flashes in a dark background, -1 for OFF flashes in a bright one.
+            - period, frequency, direction: Of a grating, as in the stream: pixels, Hz and degrees
+            - repeat: Rank of the trial among the identical ones, from 1
+            - shift: Number of frames between the position of the trial in the stream of the stimulus and the real one
+            - repeated, dropped: Number of frames repeated, and of images dropped, during the trial
+            - valid: 0 for the trials to discard, 1 for the others. A flash train must be exactly as planned. In the other stimuli one
+            frame repeated and one image dropped are accepted: the first image of a grating, for instance, is often one frame late.
+    """
+    stim    = reM[0]._data_dict[stim_name][0] #The whole sequence, even if it was placed too close to the end of the record
+    start   = find_stim_start(reM, stim_name, marker)
+    planned = np.array(marker)[int(stim.attrs["first_frame_id"]):]
+    frame, n_wrong = _first_shown(np.array(reM["signals"][0])[start:], planned)
+    if n_wrong>.05*len(planned):
+        raise ValueError("The marker does not follow "+stim_name+" from the frame "+str(start))
+
+    screen = np.array(stim, dtype=float).reshape(len(stim), -1)
+    if stim_name=="ommited_stimulus": #Flashes of 3 frames and gaps of 2 between them. The background lasts at least 60 frames.
+        first = np.append(0, np.flatnonzero(np.diff(screen[:,0]))+1)
+        train = np.diff(np.append(first, len(screen)))<10
+        begin = first[train & ~np.append(False, train[:-1])]
+        end   = first[~train & np.append(False, train[:-1])]
+        kind  = {"n_flashes":(end-begin+2)//5, "polarity":np.sign(screen[begin,0]-screen[begin-1,0])}
+    elif stim_name=="moving_gratings":
+        moving = screen.any(axis=1)
+        begin  = np.flatnonzero(moving & ~np.append(False, moving[:-1]))
+        end    = np.flatnonzero(np.append(False, moving) & ~np.append(moving, False))
+        kind   = {"period":screen[begin,0], "frequency":screen[begin,2], "direction":screen[begin,1]}
+    else:
+        begin = np.arange(int(stim.attrs["n_repeat"])) * (len(stim)//int(stim.attrs["n_repeat"]))
+        end   = begin + len(stim)//int(stim.attrs["n_repeat"])
+        kind  = {}
+
+    edges   = _frame_edges(reM)
+    trials  = pd.DataFrame({"sample":edges[start+frame[begin]], "sample_end":edges[start+frame[end]], **kind})
+    trials["repeat"]   = trials.groupby(list(kind)).cumcount()+1 if kind else np.arange(len(begin))+1
+    trials["shift"]    = start+frame[begin] - (stim.idx+begin)
+    change = np.diff(frame, prepend=-1) - 1 #Frames repeated just before an image, or -1 if the image before it was dropped
+    trials["repeated"] = [ np.sum(np.maximum(change[a+1:z+1], 0)) for a, z in zip(begin, end)]
+    trials["dropped"]  = [-np.sum(np.minimum(change[a+1:z+1], 0)) for a, z in zip(begin, end)]
+    trials["valid"]    = (trials[["repeated","dropped"]].max(axis=1) <= (0 if stim_name=="ommited_stimulus" else 1)).astype(int)
+    return trials.astype({c:np.int64 for c in trials if c!="frequency"})
+
+
+def add_waveforms(reM, clusters, waveforms, labels, time_ms, **attrs):
+    """
+    Add to a RecordMaster the raw waveform of its cells, in the stream "raw_waveforms": mean, standard deviation and number of
+    spikes. With two records sorted together, the waveforms before and after the treatment tell if a cell was followed well.
+
+    params:
+        - reM: RecordMaster to modify
+        - clusters: List of the cluster ids
+        - waveforms: List with, for each cluster, the list of its waveforms in each record: arrays of shape (n_spike, n_time)
+        - labels: Names of the records
+        - time_ms: Time of the samples in milliseconds
+        - attrs: Notes to save with the stream, for instance the unit
+    """
+    stream = np.array([[[w.mean(axis=0), w.std(axis=0)] for w in cell] for cell in waveforms], dtype=np.float32)
+    _set_stream(reM, "raw_waveforms", DataChunk(stream.reshape(len(stream), -1), idx=0, group="cell"), shape=list(stream.shape),
+                clusters=[int(c) for c in clusters], labels=list(labels), time_ms=[float(t) for t in time_ms],
+                n_spikes=[[len(w) for w in cell] for cell in waveforms], not_in_time=True, **attrs)
+
+
+def get_waveforms(reM, cluster):
+    """
+    Retrieve the raw waveform of a cell saved with `add_waveforms`.
+
+    return:
+        - Time in milliseconds
+        - Dictionnary with the names of the records as keys, and (mean, standard deviation, number of spikes) as values
+    """
+    stream = reM["raw_waveforms"][0]
+    attrs  = stream.attrs
+    idx    = attrs["clusters"].index(int(cluster))
+    waves  = np.array(stream[idx]).reshape(attrs["shape"][1:])
+    return np.array(attrs["time_ms"]), {label:(*wave, n) for label, wave, n in zip(attrs["labels"], waves, attrs["n_spikes"][idx])}
