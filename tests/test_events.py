@@ -142,8 +142,25 @@ def test_detect_eye_events():
         assert found["camera_frame"].tolist()==saccades
         assert np.allclose(found[["dx","dy"]], [(12,0), (-10,5), (0,-9), (15,15)], atol=1.6)
         blinks = detect_blinks(ellipses, fps)
-        assert blinks.to_numpy().tolist()==[[50*fps,50*fps+8,5], [110*fps,110*fps+19,20]]
+        assert blinks.columns.tolist()==["camera_frame", "camera_frame_end", "lost_frames", "closures", "valid"]
+        assert blinks.to_numpy().tolist()==[[50*fps,50*fps+8,5,2,1], [110*fps,110*fps+19,20,1,1]]
         assert len(detect_blinks(ellipses[:40*fps], fps))==0
+
+
+def test_isolated_blinks():
+    for fps in [30, 60]:
+        still = np.full((60*fps,5), 100.)
+        for start in [fps//2, 10*fps, 20*fps, 20*fps+fps//2, 30*fps, 40*fps, 50*fps]:
+            still[start:start+3] = 0
+        moving = round(fps/15)
+        still[30*fps-moving:30*fps,3]   = 20 #The lids are closing: still a good blink
+        still[40*fps-moving-1,3]        = 20 #Flat ellipse, the eye was closed shortly before
+        still[50*fps+3+fps//2,2]        = 20 #Flat along the other axis, the eye closes again shortly after
+        still[9*fps:10*fps,2:4]         = 50 #A pupil that gets larger is not a closed eye
+        blinks = detect_blinks(still, fps)
+        assert blinks["valid"].tolist()==[0,1,0,0,1,0,0] #Too close to the start of the video, good, two close blinks...
+        assert detect_blinks(still, fps, min_open=.25)["valid"].tolist()==[1,1,1,1,1,0,1]
+        assert detect_blinks(still, fps, min_open=0)["valid"].tolist()==[1]*7
 
 
 def test_plot_without_events():
@@ -160,7 +177,7 @@ def test_plot_without_events():
         axes = plot_eye_events(reM, 5)
         plt.gcf().canvas.draw()
         plt.close("all")
-        assert [ax.get_title() for ax in axes[::2]]==["Saccades, n=0"]+[t+", n="+str(len(lost)) for t in ["Blinks, pupil lost", "Blinks, pupil back"]]
+        assert [ax.get_title() for ax in axes[::2]]==["Saccades, n=0"]+[t+", n="+str(len(lost)) for t in ["Blink start", "Blink end"]]
 
 
 if __name__=="__main__":

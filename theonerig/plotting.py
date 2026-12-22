@@ -1298,8 +1298,9 @@ def plot_eye_events(reM, cluster, window=.5, bin_s=.02, gs=None):
     """
     Plot the responses of a cell to the saccades and the blinks of the record, from its single spikes. For each type of event: the
     raster, with one line per event in the order of the record, and the mean firing rate with its standard error.
-    The blinks are aligned to the first and to the last frame without pupil, and the time between the two is shaded. The
-    squares next to the raster are the stimulus on the screen.
+    The blinks are aligned to the first and to the last frame without pupil, and the time between the two is shaded: if the eye
+    closes several times, the pupil reappears in between. Events with 0 in the column "valid" are left out. The squares next
+    to the raster are the stimulus on the screen.
 
     params:
         - reM: RecordMaster with the streams of events.add_spikes and events.add_events
@@ -1311,8 +1312,8 @@ def plot_eye_events(reM, cluster, window=.5, bin_s=.02, gs=None):
     return:
         - The list of axis of the plot
     """
-    panels = [(name, align, title) for name, align, title in [("saccades", "sample", "Saccades"), ("blinks", "sample", "Blinks, pupil lost"),
-                                                              ("blinks", "sample_end", "Blinks, pupil back")] if name in reM[0].keys()]
+    panels = [(name, align, title) for name, align, title in [("saccades", "sample", "Saccades"), ("blinks", "sample", "Blink start"),
+                                                              ("blinks", "sample_end", "Blink end")] if name in reM[0].keys()]
     if gs is None:
         fig = plt.figure(figsize=(12,8))
         gs  = gridspec.GridSpec(1, 1)[0]

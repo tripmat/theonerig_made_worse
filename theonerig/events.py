@@ -367,20 +367,41 @@ def detect_saccades(ellipses, fps, min_amplitude=4, min_speed=6, min_snr=5, max_
     return events.loc[keep, ["camera_frame", "dx", "dy", "amplitude", "speed", "snr"]].reset_index(drop=True)
 
 
-def detect_blinks(ellipses, fps, max_gap=1/3):
+def detect_blinks(ellipses, fps, max_gap=1/3, min_open=1):
     """
-    Detect the blinks as the episodes in which the pupil is not found.
+    Detect the blinks as the episodes in which the pupil is not found, and mark the isolated ones.
+    A mouse often closes the eye several times in a row: closures separated by less than max_gap are the same blink. A
+    blink is valid if the eye stays open for min_open before its first closure and after its last one.
+    On closed lids the tracking sometimes returns a flat ellipse instead of 0. These frames are not counted in the blink,
+    but a blink with one of them in its surroundings is not valid.
+    Grooming is not recognised: check the video, and set valid to 0 for the blinks in which a paw covers the eye.
 
     params:
-        - ellipses: Ellipses of the pupil, of shape (n_frame, 5): a frame without pupil is 0
+        - ellipses: Ellipses of the pupil, of shape (n_frame, 5): the axes are the columns 2 and 3, and a frame without
+            pupil is 0
         - fps: Frame rate of the camera
         - max_gap: Frames without pupil closer than this, in seconds, belong to the same blink
+        - min_open: Time with the eye open that a valid blink needs on each side, in seconds
 
     return:
-        - Dataframe with one row per blink: camera_frame and camera_frame_end (first and last frame without pupil), and
-        lost_frames (number of frames without pupil)
+        - Dataframe with one row per blink: camera_frame and camera_frame_end (first and last frame without pupil),
+        lost_frames (number of frames without pupil), closures (number of times the pupil is lost) and valid (1 or 0)
     """
-    lost  = np.flatnonzero(np.asarray(ellipses, dtype=float)[:,2]==0)
-    start = np.flatnonzero(np.diff(lost, prepend=-np.inf)>max_gap*fps)
-    stop  = np.append(start[1:], len(lost))[:len(start)] #Empty if there is no blink
-    return pd.DataFrame({"camera_frame":lost[start], "camera_frame_end":lost[stop-1], "lost_frames":stop-start})
+    ellipses = np.asarray(ellipses, dtype=float)
+    lost     = np.flatnonzero(ellipses[:,2]==0)
+    start    = np.flatnonzero(np.diff(lost, prepend=-np.inf)>max_gap*fps)
+    stop     = np.append(start[1:], len(lost))[:len(start)] #Empty if there is no blink
+    first, last = lost[start], lost[stop-1]
+    closures = [1+np.sum(np.diff(lost[i:j])>1) for i,j in zip(start, stop)]
+
+    #The lids are still moving in the frames next to the blink: there, a flat ellipse is expected
+    margin, moving = round(min_open*fps), max(1, round(fps/15))
+    def is_open(frames):
+        if len(frames)>0 and (frames[0]<0 or frames[-1]>=len(ellipses)):
+            return False
+        axes = np.sort(ellipses[frames,2:4], axis=1)
+        return np.all(axes[:,0]>.6*axes[:,1]) #Never true in a frame without pupil, where both are 0
+    valid = [is_open(np.append(np.arange(i-margin, i-moving), np.arange(j+moving+1, j+margin+1))) for i,j in zip(first, last)]
+
+    return pd.DataFrame({"camera_frame":first, "camera_frame_end":last, "lost_frames":stop-start,
+                         "closures":np.array(closures, dtype=int), "valid":np.array(valid, dtype=int)})
