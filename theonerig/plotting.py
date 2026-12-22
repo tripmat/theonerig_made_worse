@@ -2,11 +2,12 @@
 
 __all__ = ['DEFAULT_COLORS', 'plot_2d_fit', 'plot_tSTA_fit', 'plot_chirpam_fit', 'plot_chirp_freq_epoch_fit',
            'plot_transient_fit', 'plot_nonlinearity_fit', 'plot_ds_wheel', 'plot_ds_wave_wheel', 'plot_fl_bars',
-           'plot_t_sta', 'plot_chirp', 'plot_spike_template', 'plot_spike_template_MEA', 'plot_autocorrelogram',
-           'plot_spike_amplitudes', 'plot_calcium_trace', 'plot_stim_epochs_to_ephy', 'plot_stim_epochs_to_calcium',
+           'plot_t_sta', 'plot_chirp', 'plot_spike_template','plot_spike_template_kilo', 'plot_spike_template_MEA', 'plot_autocorrelogram',
+           'plot_spike_amplitudes','plot_spike_amplitudes_kilo', 'plot_calcium_trace', 'plot_stim_epochs_to_ephy', 'plot_stim_epochs_to_calcium',
            'plot_cell_spatial', 'plot_stim_recap_table', 'plot_composed_A_masks', 'plot_sta_positions', 'plot_2d_sta',
            'plot_dome_flat', 'plot_dome_checker', 'plot_omitted_response', 'plot_sta_pixelcorr', 'plot_svd',
-           'plot_nonlin', 'plot_crosscorr_spikes_behav', 'configure_pyplot_recap', 'plot_recap_vivo_ephy',
+           'plot_nonlin', 'plot_crosscorr_spikes_behav', 'plot_eye_events', 'configure_pyplot_recap', 'plot_recap_vivo_ephy',"plot_recap_vivo_ephy_kilo",
+           'plot_recap_from_reM',
            'plot_recap_vivo_calcium', 'plot_recap_vitro_ephy', 'plot_recap_vivo_ephy_dome',
            'plot_recap_vivo_ephy_corr_behav', 'plot_recap_wholeField', 'plot_recap_wholeField_dome',
            'plot_recap_wholeField_vitroHiroki']
@@ -15,7 +16,7 @@ __all__ = ['DEFAULT_COLORS', 'plot_2d_fit', 'plot_tSTA_fit', 'plot_chirpam_fit',
 import matplotlib.pyplot as plt
 from matplotlib import gridspec
 from matplotlib.backends.backend_pdf import PdfPages
-from matplotlib.patches import Ellipse
+from matplotlib.patches import Ellipse, Patch
 import seaborn as sns
 import pandas as pd
 import numpy as np
@@ -23,10 +24,13 @@ import scipy.ndimage as ndimage
 from cmath import *
 
 from .core import *
+from .events import *
 from .processing import *
 from .utils import *
 from .modelling import *
 from .leddome import *
+
+from tqdm.notebook import tqdm
 
 DEFAULT_COLORS = plt.rcParams['axes.prop_cycle'].by_key()['color']
 
@@ -295,9 +299,9 @@ def plot_ds_wheel(ds_dict, cell_idx, ax=None, arrow_params={"width":.13,
 
     x_uplim = ax.get_ylim()[1]
     arrow_params["head_length"] = best_di[0]*x_uplim/6
-    ds_arrow = ax.arrow(best_di[1], x_uplim/500, 0,  best_di[0]*x_uplim, label="Best DI", facecolor='tab:purple', **arrow_params)
+    ds_arrow = ax.arrow(best_di[1], x_uplim/500, 0,  best_di[0]*x_uplim, facecolor='tab:purple', **arrow_params)
     arrow_params["head_length"] = best_oi[0]*x_uplim/6
-    os_arrow = ax.arrow(best_oi[1], x_uplim/500, 0,  best_oi[0]*x_uplim, label="Best OI", facecolor='tab:green', **arrow_params)
+    os_arrow = ax.arrow(best_oi[1], x_uplim/500, 0,  best_oi[0]*x_uplim, facecolor='tab:green', **arrow_params)
     legend_obj, legend_label = ax.get_legend_handles_labels()
     #For double legend box, need to add manually the artist for the first legend
     first_legend = ax.legend(legend_obj, legend_label, loc=(-.1,-.16))
@@ -406,7 +410,6 @@ def plot_t_sta(sta, pval=None, frame_rate=60, ax=None):
         ax.set_title("Fullfield_flickering")
     else:
         ax.set_title("Fullfield_flickering p="+format_pval(pval))
-
     return ax
 
 # Cell
@@ -443,8 +446,8 @@ def plot_chirp(stim_inten, spike_bins, smooth=True, n_repeats=None, frame_rate=6
         repeat_df = pd.DataFrame(list(zip(np.linspace(0,len_/frame_rate,len_),
                                           [str(i)]*len_,
                                           repeat_am)), columns=["timepoint","repeat","signal"])
-        df = df.append(repeat_df, ignore_index=True)
-    g = sns.lineplot(x="timepoint", y="signal", data=df, ax=ax, n_boot=100) #Small n_boot to speed_up plotting
+        df = pd.concat([df, repeat_df], ignore_index=True)
+    g = sns.lineplot(x="timepoint", y="signal", data=df, ax=ax, n_boot=100, seed=0, color="black") #Small n_boot to speed_up plotting
                                                                             # (default n_boot=10000)
 
     min_val, max_val = ax.get_ylim()
@@ -528,6 +531,85 @@ def plot_spike_template(cluster_composition, phy_dict, shanks_idx, ax=None):
         ax.set_title("Shank "+str(template_shank+1))
         ax.set_xticks([])
 
+def plot_spike_template_kilo(cluster_composition, phy_dict, shanks_idx, multiplication_factor_spike_template, ax=None):
+    """
+    Plot the spike template obtained with phy for a silicone probe.
+
+    params:
+        - cluster_composition: List of phy format clusters corresponding to that cell
+        - phy_dict: Phy result dictionnary
+        - shanks_idx: Idx of shanks for the channels obtained with `utils.get_shank_channels`
+        - ax: The axis for the plot. If None, a new plot is created
+
+    return:
+        - The axis of the plot
+
+    """
+    if ax is None:
+        fig, ax = plt.subplots()
+
+    templates         = phy_dict["templates"]
+    channel_map       = phy_dict["channel_map"]
+    channel_positions = phy_dict["channel_positions"]
+    new_phy_version   = "template_ind" in phy_dict.keys()
+    if new_phy_version:
+        template_ind = phy_dict["template_ind"]
+    template_idx = cluster_composition[0]
+    n_points     = 30
+    mask_trace   = np.arange(templates.shape[1]//2-10,
+                             templates.shape[1]//2+(n_points-10))
+
+    if new_phy_version:
+        template_shank    = np.where(shanks_idx==template_ind[cluster_composition[0]][0])[0][0]
+        shank_templates   = templates
+        selected_channels = shanks_idx[template_shank]
+        selected_channels = selected_channels[selected_channels!=-1]
+
+        min_x = np.min(channel_positions[selected_channels][:,0])-5
+        max_x = np.max(channel_positions[selected_channels][:,0])+n_points+5
+        min_y = np.min(channel_positions[selected_channels][:,1])-abs(np.min(shank_templates))-5
+        max_y = np.max(channel_positions[selected_channels][:,1])+abs(np.max(shank_templates))+5
+        for j, templ in enumerate(cluster_composition):
+            color = DEFAULT_COLORS[j%len(DEFAULT_COLORS)]
+            for i, chann_idx in enumerate(template_ind[templ]):
+                if chann_idx==-1:
+                    break
+                pos = channel_positions[chann_idx]
+                ax.plot(np.arange(n_points)+pos[0], shank_templates[templ,mask_trace,i]*4+pos[1], c=color)
+                if j==0:
+                    name_chann = str(channel_map[chann_idx])
+                    ax.text(pos[0]-3, pos[1]-2, name_chann)
+        ax.set_ylim(min_y, max_y)
+        ax.set_xlim(min_x, max_x)
+        ax.set_title("Shank "+str(template_shank+1))
+        ax.set_xticks([])
+
+    else:
+        tmp            = np.abs( templates[template_idx]) == np.max(np.abs(templates[template_idx]) )
+        template_pos   = np.where(tmp)[1][0]
+        template_shank = np.where(shanks_idx==template_pos)[0][0]
+        selected_channels = shanks_idx[template_shank]
+        selected_channels = selected_channels[selected_channels!=-1] #Removing the disabled channels
+        shank_templates   = templates[:,:,selected_channels]
+
+        selected_map = channel_map[selected_channels]
+        min_x = np.min(channel_positions[selected_channels][:,0])
+        for j, templ in enumerate(cluster_composition):
+            color = DEFAULT_COLORS[j%len(DEFAULT_COLORS)]
+            for i, pos in enumerate(channel_positions[selected_channels]):
+                ax.plot(np.arange(n_points)+pos[0]-min_x, shank_templates[templ,mask_trace,i]*multiplication_factor_spike_template +pos[1], color = "black")
+                if j==0:
+                    name_chann = str(selected_map[i])
+                    ax.text(pos[0]+20-min_x, pos[1]-15, name_chann, color="black", fontdict={"size":10})
+        ax.set_title("Shank "+str(template_shank+1))
+        ax.set_ylim(-50,170)
+        ax.set_xlim(-5,75)
+        ax.set_xticks([])
+
+
+
+
+
 def plot_spike_template_MEA(cluster_composition, templates, channel_positions, ax=None):
     """
     Plot the spike template obtained with phy for a micro electrode array.
@@ -592,7 +674,7 @@ def plot_autocorrelogram(cluster, spike_times, spike_clusters, bin_ms=.001, samp
     corr = np.correlate(hist_tails, hist, mode="valid")
     corr[tails]=0
 
-    ax.bar(np.linspace(-tails*bin_ms*1000,tails*bin_ms*1000,tails*2+1), corr, width=bin_ms*1000)
+    ax.bar(np.linspace(-tails*bin_ms*1000,tails*bin_ms*1000,tails*2+1), corr, width=bin_ms*1000, color="black")
     ax.set_title("Autocorrelogram, bin="+str(bin_ms*1000)+"ms")
 
     return ax
@@ -633,6 +715,84 @@ def plot_spike_amplitudes(cluster, spike_templates, spike_clusters, spike_times,
     ax.set_title("Spike amplitudes - n°spike: "+str(total_spikes))
     ax.set_ylim(0,2)
 
+    return ax
+
+def plot_spike_amplitudes_kilo(reM, cluster, spike_templates, spike_clusters, spike_times, amplitudes, n_max_dots=10000, ax=None):
+    """
+    Plot a subset of all spikes amplitudes of a cell.
+
+    params:
+        - cluster: Cluster id of the cell
+        - spike_templates: Original templates id in phy format
+        - spike_times: Times of all spikes in phy format
+        - spike_clusters: cluster associated to the spikes in phy format
+        - amplitudes: Spike amplitudes in phy format
+        - n_max_dots: Max limit for the number of spikes to not overload the plot
+        - ax: The axis for the plot. If None, a new plot is created
+
+    return:
+        - The axis of the plot
+
+    """
+    if ax is None:
+        fig, ax = plt.subplots()
+
+    mask_cluster = spike_clusters==cluster
+    clusters = np.unique(spike_templates[mask_cluster])
+    points_per_cluster = n_max_dots//len(clusters)
+    total_spikes = np.sum(mask_cluster)
+    for templ in clusters:
+        mask_template    = spike_templates==templ
+        n_spike_template = np.sum(mask_template)
+        proportion       = n_spike_template/total_spikes
+        n_sp_to_plot     = int(n_max_dots*proportion)
+        mask_selected_spikes = np.linspace(0, n_spike_template, n_sp_to_plot, dtype=int, endpoint=False)
+        ydata = amplitudes[mask_template][mask_selected_spikes]
+        ax.scatter(spike_times[mask_template][mask_selected_spikes], ydata, s=1, color="black")
+
+    #ax.set_xticks([])
+    ax.set_title("Spike amplitudes - n°spike: "+str(total_spikes))
+    ypbot = np.percentile(ydata, 1)
+    yptop = np.percentile(ydata, 99)
+    ypad = 0.2*(yptop - ypbot)
+    ymin = ypbot - ypad
+    ymax = yptop + ypad
+    ax.set_ylim(ymin,ymax)
+
+    
+    # plot_stim_epochs
+    seq = reM._sequences[0]
+    stim_names = seq.get_names_group("stim")
+    stim_names_to_print = stim_names[:]
+    for i in range (len(stim_names)):
+        if stim_names[i] == "checkerboard":
+            stim_names_to_print[i] = "Checkerboard"
+        if stim_names[i] == "chirp_freq_epoch":
+            stim_names_to_print[i] = "FM"
+        if stim_names[i] == "chirp_am":
+            stim_names_to_print[i] = "AM"
+        if stim_names[i] == "ommited_stimulus":
+            stim_names_to_print[i] = "OSR"
+        if stim_names[i] == "moving_gratings":
+            stim_names_to_print[i] = "Gratings"
+        if stim_names[i] == "fullfield_flicker":
+            stim_names_to_print[i] = "FFF"
+    idx_l = []
+    for stim_name in stim_names:
+        dc = seq._data_dict[stim_name][0]
+        idx_l.append(dc.idx)
+    idx_l = np.array(idx_l)
+    order_stim = np.argsort(idx_l)
+    for stim_idx in order_stim:
+        stim_name = stim_names[stim_idx]
+        text = stim_names_to_print[stim_idx]
+        dc = seq._data_dict[stim_name][0]
+        len_dc = seq["main_tp"][dc.idx+len(dc)]-seq["main_tp"][dc.idx]
+        start_dc = seq["main_tp"][dc.idx]
+        ax.barh(ymin, len_dc, left=start_dc, height=(ymax-ymin)/6, color = "gray")
+        ax.text(start_dc+ 5000, ymin+(ymax-ymin)/32, text, fontdict={"size":10}, color = "white", weight = "bold")
+    
+    
     return ax
 
 def plot_calcium_trace(cell_trace, ax=None):
@@ -1128,6 +1288,79 @@ def plot_crosscorr_spikes_behav(behav, corr_behav_lag, p_value_peak, offset_peak
     return ax
 
 # Cell
+#Names and colors of the stimuli in the plots of the eye events
+STIM_LABELS = {"checkerboard":"Checkerboard", "fullfield_flicker":"FFF", "chirp_freq_epoch":"FM", "chirp_am":"AM",
+               "ommited_stimulus":"OSR", "moving_gratings":"Gratings"}
+STIM_COLORS = {"checkerboard":"#257de0", "chirp_freq_epoch":"#f47230", "chirp_am":"#00b894", "ommited_stimulus":"#f2a600",
+               "moving_gratings":"#ee7fac", "fullfield_flicker":"#008a17", "no_stim":"#b5b5b5"}
+
+def plot_eye_events(reM, cluster, window=.5, bin_s=.02, gs=None):
+    """
+    Plot the responses of a cell to the saccades and the blinks of the record, from its single spikes. For each type of event: the
+    raster, with one line per event in the order of the record, and the mean firing rate with its standard error.
+    The blinks are aligned to the first and to the last frame without pupil, and the time between the two is shaded: if the eye
+    closes several times, the pupil reappears in between. Events with 0 in the column "valid" are left out. The squares next
+    to the raster are the stimulus on the screen.
+
+    params:
+        - reM: RecordMaster with the streams of events.add_spikes and events.add_events
+        - cluster: Cluster id of the cell
+        - window: Time to plot before and after the events, in seconds
+        - bin_s: Duration of the bins of the firing rate, in seconds
+        - gs: gridspec.GridSpec of a matplotlib figure. If None, a new figure is created.
+
+    return:
+        - The list of axis of the plot
+    """
+    panels = [(name, align, title) for name, align, title in [("saccades", "sample", "Saccades"), ("blinks", "sample", "Blink start"),
+                                                              ("blinks", "sample_end", "Blink end")] if name in reM[0].keys()]
+    if gs is None:
+        fig = plt.figure(figsize=(12,8))
+        gs  = gridspec.GridSpec(1, 1)[0]
+    else:
+        fig = plt.gcf()
+    grid = gridspec.GridSpecFromSubplotSpec(3, len(panels), subplot_spec=gs, height_ratios=[10,5,2.6], wspace=.2, hspace=.08)
+    spike_times, sampling_rate = get_spikes(reM, cluster), reM["spike_times"][0].attrs["sampling_rate"]
+    axes, stims = [], []
+    for i, (name, align, title) in enumerate(panels):
+        events = get_events(reM, name)
+        zero   = events[align]
+        raster = event_raster(spike_times, zero, window, window, sampling_rate)
+        stims.extend(events["stimulus"])
+
+        ax = fig.add_subplot(grid[0,i])
+        if name=="blinks":
+            ax.barh(range(len(events)), (events["sample_end"]-events["sample"])/sampling_rate, left=(events["sample"]-zero)/sampling_rate,
+                    height=1, color="#e3e3e3", linewidth=0)
+        ax.eventplot(raster, colors="black", linelengths=.85, linewidths=.7)
+        ax.scatter([-1.045*window]*len(events), range(len(events)), c=[STIM_COLORS.get(s, "black") for s in events["stimulus"]],
+                   marker="s", s=min(26, 1500/max(len(events), 1)), linewidth=0, clip_on=False)
+        ax.set(xlim=(-window,window), ylim=(len(events)-.5,-.5), xticklabels=[], yticks=[])
+        ax.set_title(title+", n="+str(len(events)), fontsize=12)
+
+        rate_ax = fig.add_subplot(grid[1,i])
+        time, mean, sem = event_psth(raster, window, window, bin_s)
+        rate_ax.fill_between(time, mean-sem, mean+sem, color="#c9c9c9", linewidth=0)
+        rate_ax.plot(time, mean, color="black", linewidth=1.4)
+        rate_ax.set(xlim=(-window,window), ylim=(0, 1.05*np.nanmax([*mean, *(mean+sem), 1])))
+        rate_ax.set_xlabel("Time (s)", fontsize=11)
+        if i==0:
+            rate_ax.set_ylabel("spikes/s", fontsize=11)
+        for a in [ax, rate_ax]:
+            a.axvline(0, color="red", linewidth=.9)
+            a.tick_params(labelsize=10)
+            a.spines["top"].set_visible(False)
+            a.spines["right"].set_visible(False)
+        ax.spines["left"].set_visible(False)
+        axes.extend([ax, rate_ax])
+
+    legend_ax = fig.add_subplot(grid[2,:])
+    legend_ax.axis("off")
+    legend_ax.legend(handles=[Patch(color=STIM_COLORS.get(s, "black"), label=STIM_LABELS.get(s, s)) for s in [*STIM_COLORS, *sorted(set(stims)-set(STIM_COLORS))]
+                              if s in stims], ncol=8, loc="lower center", frameon=False, fontsize=11, handlelength=1, columnspacing=1.3)
+    return axes
+
+# Cell
 def configure_pyplot_recap(small_size=14, medium_size=18, bigger_size=24):
     """
     Set the fontsize and other style of matplotlib and seaborn for the recap plots.
@@ -1287,6 +1520,185 @@ def plot_recap_vivo_ephy(title_dict, reM, phy_dict, cluster_ids, df_stim, cell_d
     sns.set()
     plt.rcdefaults()
     print()
+
+    
+
+
+def plot_recap_vivo_ephy_kilo(title_dict, reM, phy_dict, cluster_ids, df_stim, cell_db_ids=None,
+                         checkerboard=None, fullfield_fl=None, fl_bars=None, chirp_am=None,
+                         chirp_fm=None, moving_gratings=None, water=None,
+                         export_path="./recap_plot.pdf", eye_events=False):
+    
+    """
+    Plot the recap pdf of in vivo electrophy records for spike sorting run with Kilosort2.
+
+    params:
+        - title_dict: A dictionnary containing the str info for the title: keys(condition, date, record_name, record_id)
+        - reM: The record master object of the record
+        - phy_dict: A dictionnary containing the results from phy (see utils.phy_results_dict())
+        - cluster_ids: A list of the cluster id used by phy, to plot. Usually the cells classified as good.
+        - df_stim: Stimulus dataframe recap of their syncronisation obtained with `utils.stim_recap_df`
+        - cell_db_ids: A list of the database ids of the cells corresponding to cluster_ids.
+        - checkerboard: A matrix of STA of cells to the checkerboard stimulus of shape (n_cell, 16, height, width)
+        - fullfield_fl: A matrix of STA of cells to the fullfield_flicker stimulus of shape (n_cell, 16)
+        - fl_bars: A matrix of STA of cells to the flickering_bars stimulus of shape (n_cell, 16, height, width)
+        - chirp_am: A tuple of the chirp_am obtained from a pipe, where [0] is the stimulus and [1] the cells response
+        - chirp_fm: Same as chirp_am but for a chirp_fm stimulus
+        - moving_gratings: The dict of response obtained from `utils.group_direction_response`
+        - water: A matrix of STA of cells to the water stimulus of shape (n_cell, 16, height, width)
+        - export_path: The path for a pdf file to be exported. If None, the plot is displayed.
+        - eye_events: Flag to plot the responses to the saccades and blinks saved in reM (see the module events). They take
+            the place of the flickering bars.
+    """
+    print("Generating the recap plot")
+    configure_pyplot_recap()
+
+    shanks_idx = get_shank_channels(phy_dict["channel_positions"])
+    cond = title_dict["condition"]
+    date = title_dict["date"]
+    record_name = title_dict["record_name"]
+    record_id = title_dict["record_id"]
+    project = title_dict["project"]
+    notes = title_dict["From_Lab_Book"]
+
+    if cell_db_ids is None:
+        cell_db_ids = [-1]*len(cluster_ids)
+
+    with PdfPages(export_path) as pp:
+
+        #Plotting Cover
+        fig = plt.figure(figsize=(8.267717*2,11.69291*2)) #A4 values in inches *2
+        gs  = gridspec.GridSpec(28, 20, left=0.05, right=.95, top=.92, bottom=.05, wspace=0.00, hspace=0.00)
+        ax_rem  = fig.add_subplot(gs[:10,2:-1])
+        reM.plot(ax=ax_rem)
+
+        ax_stim_recap  = fig.add_subplot(gs[11:16,:])
+        plot_stim_recap_table(df_stim, ax=ax_stim_recap)
+        suptitle = " - ".join([str(record_id),cond, date, record_name,project])
+        plt.suptitle(suptitle)
+
+        #Plot text 
+        ax_labbook_notes = fig.add_subplot(gs[18:,:])
+        ax_labbook_notes.set_xticks([])
+        ax_labbook_notes.set_yticks([])
+        ax_labbook_notes.spines['right'].set_visible(False)
+        ax_labbook_notes.spines['left'].set_visible(False)
+        ax_labbook_notes.spines['bottom'].set_visible(False) 
+
+        x = 0
+        y=1
+        for i in range(len(notes)):
+            ax_labbook_notes.text(x=x, y=y-0.1, s= " - " + notes[i], size = "xx-large")
+            y=y-0.1
+        
+
+        pp.savefig()
+        plt.close()
+
+        cell_idx_cast = str
+        if type(list(reM["S_matrix"][0].attrs["cell_map"].keys())[0]) is int:
+            cell_idx_cast = int
+        for cluster, cell_id in zip(cluster_ids, cell_db_ids):
+            reM_cell_idx = reM["S_matrix"][0].attrs["cell_map"][cell_idx_cast(cluster)]#np.where(cluster==cluster_ids)[0][0]
+
+            fig = plt.figure(figsize=(8.267717*2,11.69291*2)) #A4 values in inches *2
+            suptitle = " - ".join([str(record_id), "Cluster n°"+str(cluster), cond, date, record_name, project])
+            plt.suptitle(suptitle)
+
+            mask_cluster        = phy_dict["spike_clusters"]==cluster
+            cluster_composition = np.unique(phy_dict["spike_templates"][mask_cluster])
+
+            gs = gridspec.GridSpec(28, 20, left=0.05, right=.95, top=.92, bottom=.05, wspace=0.00, hspace=0.00)
+
+            #Template on electrodes
+            cell_loc_ax = fig.add_subplot(gs[0:4,0:2])
+            plot_spike_template_kilo(cluster_composition, phy_dict, shanks_idx, multiplication_factor_spike_template=50, ax=cell_loc_ax)
+
+            #Autocorrelogram
+            autocorr_ax = fig.add_subplot(gs[0:4,3:7])
+            plot_autocorrelogram(cluster, phy_dict["spike_times"], phy_dict["spike_clusters"],
+                                 bin_ms=.001, sampling_rate=30000, tails=30, ax=autocorr_ax)
+
+            #Spike amplitude across time
+            sp_amp_ax = fig.add_subplot(gs[0:4,8:])
+            plot_spike_amplitudes_kilo(reM, cluster, phy_dict["spike_templates"], phy_dict["spike_clusters"],
+                                  phy_dict["spike_times"], phy_dict["amplitudes"], ax=sp_amp_ax)
+            #plot_stim_epochs_to_ephy(reM, y_pos=0.2, ax=sp_amp_ax)
+
+            #Checkerboard STA
+            if checkerboard is not None:
+                pval_checker = checkerboard[1][reM_cell_idx]
+                pval_checker = np.min(pval_checker[pval_checker!=0])
+                inner_grid = gridspec.GridSpecFromSubplotSpec(4, 4,
+                            subplot_spec=gs[5:12,0:12], wspace=.09, hspace=.13)
+                plot_2d_sta(checkerboard[0][reM_cell_idx], pval=pval_checker, gs=inner_grid, title="Checkerboard")
+            #Water STA
+            elif water is not None:
+                pval_water = water[1][reM_cell_idx]
+                pval_water = np.min(pval_water[pval_water!=0])
+                inner_grid = gridspec.GridSpecFromSubplotSpec(4, 4,
+                            subplot_spec=gs[5:12,0:12], wspace=.09, hspace=.13)
+                plot_2d_sta(water[0][reM_cell_idx], pval=pval_water, gs=inner_grid, title="Water")
+
+            #Fullfield flickering STA
+            if fullfield_fl is not None:
+                pval_fffl = fullfield_fl[1][reM_cell_idx]
+                pval_fffl = np.min(pval_fffl[pval_fffl!=0])
+                sp_amp_ax = fig.add_subplot(gs[5:12,13:])
+                plot_t_sta(fullfield_fl[0][reM_cell_idx], pval=pval_fffl, ax=sp_amp_ax)
+
+            #Chirp_FM
+            if chirp_fm is not None:
+                chirpfm_ax = fig.add_subplot(gs[13:16,:])
+                plot_chirp(chirp_fm[0], chirp_fm[1][:,reM_cell_idx], smooth=False, ax=chirpfm_ax)
+                chirpfm_ax.set_title("Chirp FM")
+
+            #Chirp_AM
+            if chirp_am is not None:
+                chirpam_ax = fig.add_subplot(gs[17:20,:])
+                plot_chirp(chirp_am[0], chirp_am[1][:,reM_cell_idx], smooth=False, ax=chirpam_ax)
+                chirpam_ax.set_title("Chirp AM")
+
+            #Flickering bars
+            if fl_bars is not None:
+                pval_bars = fl_bars[1][reM_cell_idx]
+                pval_bars = np.min(pval_bars[pval_bars!=0])
+                fl_bars_ax = fig.add_subplot(gs[21:,:12])
+                plot_fl_bars(fl_bars[0][reM_cell_idx], pval=pval_bars, ax=fl_bars_ax)
+            #Saccades and blinks
+            elif eye_events:
+                plot_eye_events(reM, cluster, gs=gs[21:,:12])
+
+            #Moving gratings
+            if moving_gratings is not None:
+                ds_ax = fig.add_subplot(gs[21:,13:], projection="polar")
+                plot_ds_wheel(moving_gratings, cell_idx=reM_cell_idx, ax=ds_ax)
+
+            pp.savefig()
+            plt.close()
+
+            print("Cell cluster n°",cluster,"done")
+
+    sns.set()
+    plt.rcdefaults()
+    print()
+
+# Cell
+def plot_recap_from_reM(reM, export_path="./recap_plot.pdf", cluster_ids=None):
+    """
+    Plot the recap pdf of an in vivo electrophy record using only its RecordMaster. All the responses are computed from the single
+    spikes, and the saccades and blinks are added if the RecordMaster has them.
+
+    params:
+        - reM: RecordMaster with the streams of events.add_spikes
+        - export_path: The path for a pdf file to be exported.
+        - cluster_ids: A list of the cluster ids to plot. If None, all the good clusters.
+    """
+    phy_dict = get_phy_dict(reM)
+    plot_recap_vivo_ephy_kilo(title_dict=reM["spike_times"][0].attrs["title_dict"], reM=reM, phy_dict=phy_dict,
+                              cluster_ids=phy_dict["good_clusters"] if cluster_ids is None else cluster_ids, df_stim=stim_recap_df(reM),
+                              export_path=export_path, eye_events=any(name in reM[0].keys() for name in ["saccades", "blinks"]),
+                              **get_spike_responses(reM))
 
 # Cell
 def plot_recap_vivo_calcium(title_dict, reM, A_matrix, cell_traces, df_stim, cell_indexes=None, cell_db_ids=None,
