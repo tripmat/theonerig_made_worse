@@ -116,6 +116,7 @@ The `S_matrix` counts the spikes in each frame of `main_tp`. With the functions 
 | `spike_templates`, `spike_amplitudes` | Kilosort template and amplitude of the same spikes | -1 |
 | `saccades` | The saccade that starts in this frame: time (`sample`), direction (`dx`, `dy`), amplitude, speed... | 0 |
 | `blinks` | The blink that starts in this frame: time of the first and of the last camera frame without pupil (`sample`, `sample_end`), number of closures... | 0 |
+| `osr_trials`, `gratings_trials`, `am_trials`, `fm_trials` | The trial of a stimulus that starts in this frame: time when it was really shown (`sample`, `sample_end`), type of trial, and if it was shown as planned | 0 |
 
 The examples use the record in the subfolder "simulated_ephy" of "files". Everything in it is simulated, including the responses of the cells. To use your own record, change the path and the cluster.
 
@@ -144,7 +145,7 @@ spikes = data["spike_times"][data["spike_clusters"]==cluster] #In order of time
 print(data["spike_times"].shape, spikes.shape)
 ```
 
-    (10200, 7) (2961,)
+    (10200, 8) (2941,)
     
 
 `event_raster` aligns them to a list of times, here the start of each of the 10 repeats of the chirp:
@@ -198,7 +199,7 @@ print(saccades.shape)
 print(data["saccades"].attrs["columns"])
 ```
 
-    (16, 8)
+    (17, 8)
     ['sample', 'camera_frame', 'dx', 'dy', 'amplitude', 'speed', 'snr', 'valid']
     
 
@@ -211,11 +212,11 @@ print(blinks[["frame", "sample", "sample_end", "closures", "stimulus"]].head())
 ```
 
        frame   sample  sample_end  closures      stimulus
-    0   3541  1772000     1772000         1  checkerboard
-    1   3853  1928000     1937000         3  checkerboard
-    2   4283  2143000     2148000         2  checkerboard
-    3   4611  2307000     2307000         1  checkerboard
-    4   5287  2645000     2645000         1  checkerboard
+    0   3855  1929000     1938000         3  checkerboard
+    1   4197  2100000     2110000         3  checkerboard
+    2   4599  2301000     2302000         1  checkerboard
+    3   5003  2503000     2513000         3  checkerboard
+    4   5637  2820000     2833000         4  checkerboard
     
 
 To plot the response to the saccades, take all the spikes of the cell with `get_spikes`, because a pipe does not have the ones outside of the selected stimulus:
@@ -250,9 +251,97 @@ plt.show()
 
 To use only some of the events, filter the dataframe: `saccades[saccades["stimulus"]=="checkerboard"]`. The column `frame` is the row of the event in the reM, for the streams with one value per frame. With `frame = saccades["frame"][0]`, `reM["eye_tracking"][0][frame-30:frame+30]` is the pupil in the half second before and after the first saccade.
 
+#### Pipe the trials of a stimulus
+
+The sequences stored in `ommited_stimulus`, `moving_gratings`, `chirp_am` and `chirp_freq_epoch` are the planned ones (`checkerboard` and `fullfield_flicker` are already corrected frame by frame). When the computer shows a frame for too long or skips one, all that follows comes at another time, and the trial where it happens is not as planned. These streams have the time when each trial was really shown, read on the marker of the photodiode:
+
+| Stimulus | Stream | A trial is | Its columns |
+|---|---|---|---|
+| `ommited_stimulus` | `osr_trials` | A flash train | `n_flashes`, `polarity` (1 for ON flashes in a dark background, -1 for OFF flashes in a bright background) |
+| `moving_gratings` | `gratings_trials` | A grating, without the gray screen after it | `period` (pixels), `frequency` (Hz), `direction` (degrees), as in the stream |
+| `chirp_am` | `am_trials` | A repeat | |
+| `chirp_freq_epoch` | `fm_trials` | A repeat | |
+
+Only the times of the trials are corrected. The spikes must not be moved, because they are on the same clock as the saccades, the blinks and the other stimuli.
+
+`get_events` returns the trials to use. In the record of the example the screen held the background between two trains for 2 frames too many, and later it made a flash too long. The trains that follow have a `shift`, and the one with the wrong flash (number 50) is left out:
+
+```
+trials = get_events(reM, "osr_trials")
+print(trials.loc[46:52, ["frame", "sample", "sample_end", "n_flashes", "polarity", "repeat", "shift"]])
+```
+
+        frame    sample  sample_end  n_flashes  polarity  repeat  shift
+    46  26905  13453700    13465200          5        -1       2      0
+    47  26990  13496200    13520200         10        -1       2      0
+    48  27102  13552200    13553700          1        -1       3      2
+    49  27167  13584700    13588700          2        -1       3      2
+    50  27323  13662700    13686700         10        -1       3      3
+    51  27433  13717700    13719200          1        -1       4      3
+    52  27498  13750200    13754200          2        -1       4      3
+    
+
+A trial with a `shift` can be used, because `frame`, `sample` and `sample_end` are already the real ones. To plot the responses, align the spikes to `sample` or, for the omitted stimulus, to `sample_end`, which is the end of the last flash:
+
+```
+trains = trials[(trials["n_flashes"]==5) & (trials["polarity"]==-1)] #OFF flashes in a bright background
+raster = event_raster(get_spikes(reM, cluster), trains["sample_end"], before=.7, after=.7)
+time, mean, sem = event_psth(raster, before=.7, after=.7, bin_s=1/60)
+
+fig, (ax_raster, ax_rate) = plt.subplots(2, 1, sharex=True, figsize=(6,5))
+ax_raster.eventplot(raster, colors="black")
+ax_raster.set(ylabel="Flash train")
+ax_rate.fill_between(time, mean-sem, mean+sem, color="lightgray")
+ax_rate.plot(time, mean, color="black")
+ax_rate.set(xlabel="Time from the end of the last flash (s)", ylabel="Spikes/s")
+plt.show()
+```
+
+
+![png](docs/images/output_49_0.png)
+
+
+`plot_osr` makes this plot for all the trains. The two strips of each row are the screen, and `n=9` tells that one train was left out:
+
+```
+plot_osr(reM, cluster)
+plt.show()
+```
+
+
+![png](docs/images/output_51_0.png)
+
+
+To cut the `S_matrix`, or another stream with one value per frame, pipe the trials with it. The rows where no trial starts are 0:
+
+```
+pipe  = Data_Pipe(reM, ["S_matrix", "osr_trials"])
+pipe += "ommited_stimulus"
+data  = pipe[0]
+
+valid  = data["osr_trials"].attrs["columns"].index("valid")
+starts = np.flatnonzero(data["osr_trials"][:,valid]==1) #Rows where a train to use starts
+counts = np.array([data["S_matrix"][start-20:start+60] for start in starts])
+print(counts.shape) #Trains, frames and cells
+```
+
+    (79, 80, 3)
+    
+
+| Column of all the trials | Meaning |
+|---|---|
+| `frame` | Row of the reM where the trial starts. It is added by `get_events` |
+| `sample`, `sample_end` | Time of the first frame of the trial, and of the first frame after it. For a flash train, `sample_end` is the end of the last flash |
+| `repeat` | Rank of the trial among the identical ones, from 1 |
+| `shift` | Number of frames between the planned position of the trial and the real one |
+| `repeated`, `dropped` | Number of frames repeated, and of images dropped, during the trial |
+| `valid` | 0 for the trials to discard: the flash trains that are not exactly as planned, and the trials of the other stimuli with more than one frame repeated or more than one image dropped |
+
+`get_osr_responses(reM, cluster)` returns the spikes of a cell in all the flash trains to use, from 20 frames before the first flash to 40 frames after the last one.
+
 #### Recap of all the cells
 
-`plot_recap_from_reM(reM, "cell_summary.pdf")` writes the recap pdf, with one page per good cluster. It only needs the reM, and computes all the responses from the single spikes.
+`plot_recap_from_reM(reM, "cell_summary.pdf")` writes the recap pdf, with one page per good cluster. It only needs the reM, and computes all the responses from the single spikes, in the trials to use and at the time they were really shown if the reM has them. The saccades and blinks, the omitted stimulus (if the reM has `osr_trials`) and the raw waveforms (saved with `add_waveforms`, useful when two records are sorted together) are added to the page.
 
 #### Good to know
 
@@ -260,6 +349,7 @@ To use only some of the events, filter the dataframe: `saccades[saccades["stimul
 - A pipe returns all the events, `get_events` only the valid ones. Use `get_events(reM, "blinks", valid_only=False)` for all of them.
 - `spike_clusters` also has the spikes of other clusters that share a template with the good ones, because the plot of the amplitudes needs them. `get_spikes(reM)` returns a dictionary with the good clusters only.
 - The times are in samples, 30000 per second. If yours are different, give `sampling_rate` to `add_spikes` and `event_raster`.
+- The h5 file can also be read without theonerig. In MATLAB, `h5read(path, '/0/osr_trials/0')` gives one column per frame, with zeros where no flash train starts, and the attribute `columns` has the names of the rows.
 - Older records do not have these streams. `reM[0].keys()` lists the ones in a record.
 
 #### Add them to your record
@@ -268,6 +358,7 @@ In the synchronisation notebook, once the `S_matrix` is in the reM:
 
 ```
 from theonerig.events import *
+from theonerig.synchro.extracting import unpack_stim_npy
 
 add_spikes(reM, phy_dict, good_clusters, title_dict) #The same variables as for the recap plot
 
@@ -279,9 +370,16 @@ add_events(reM, "saccades", saccades, cam_tp)
 blinks = detect_blinks(ellipses, fps) #It has the column valid, with 1 for the isolated blinks
 blinks.loc[[12,13], "valid"] = 0 #The ones during grooming
 add_events(reM, "blinks", blinks, cam_tp)
+
+for stim_name, name in TRIALS.items(): #The trials at the time they were really shown
+    if stim_name in reM[0].keys():
+        marker = unpack_stim_npy(stim_folder, reM[stim_name][0].attrs["md5"])[1]
+        add_events(reM, name, detect_trials(reM, stim_name, marker))
 ```
 
 `ellipses` is the pupil in each frame of the camera (x, y, two axes and angle), with 0 when it is not found, `fps` is the frame rate of the camera, and `cam_tp` the time of each camera frame on the clock of `main_tp`. Always check the events on the video: a movement of the lids can pass for a saccade. Check also that `cam_tp` has one time per frame of the video, because a missing one shifts all the events that follow.
+
+`stim_folder` is the folder with the npy files of the stimuli. `detect_trials` stops with an error if the marker does not follow the sequence. If all the trials of a stimulus have the same large `shift`, the synchronisation put it in a wrong place: `find_stim_start` gives the real one, read on the barcode shown before the stimulus.
 
 # Export your synchronise records or import the records of your friends
 
