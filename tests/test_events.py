@@ -12,7 +12,7 @@ import pandas as pd
 
 from theonerig.core import DataChunk, Data_Pipe, RecordMaster, export_record, import_record
 from theonerig.events import *
-from theonerig.plotting import plot_eye_events
+from theonerig.plotting import plot_eye_events, plot_osr, plot_waveforms
 from theonerig.utils import spike_to_dataChunk
 
 GOOD = [2, 5]
@@ -178,6 +178,202 @@ def test_plot_without_events():
         plt.gcf().canvas.draw()
         plt.close("all")
         assert [ax.get_title() for ax in axes[::2]]==["Saccades, n=0"]+[t+", n="+str(len(lost)) for t in ["Blink start", "Blink end"]]
+
+
+BARCODE = [3,3,0,0,0,2,2,4,4,4,1,1,3,3,3,0,0,2,1,1]
+
+
+def show(reM, name, screen, marker, altered, start=1500, stored=1500, **attrs):
+    """Record with a stimulus and the marker read by the photodiode while it was shown from the frame `start`. The marker has one level per
+    image, and `altered` the number of frames that some images stay more, or -1 if they are dropped. `stored` is the place where the
+    synchronisation put the stimulus. Return the record, the marker with its barcode, and the frame in which each image came."""
+    marker = np.append(marker, [(marker[-1]+1)%5]*12) #There are some images after the stimulus
+    stay   = np.ones(len(marker), dtype=int)
+    for image, change in altered.items():
+        stay[image] += change
+    images  = np.repeat(np.arange(len(marker)), stay)
+    signals = np.zeros(6000, dtype=int)
+    signals[start-len(BARCODE):start] = BARCODE
+    signals[start:start+len(images)]  = marker[images]
+    reM_stim = RecordMaster([(reM[0]["main_tp"], DataChunk(signals, idx=0, group="sync"))])
+    stim     = DataChunk(screen, idx=stored, group="stim")
+    stim.attrs.update(first_frame_id=len(BARCODE), **attrs)
+    reM_stim[name] = stim
+    return reM_stim, np.append(BARCODE, marker), start+np.searchsorted(images, np.arange(len(marker)))
+
+
+def show_osr(reM, altered, **kwargs):
+    """Omitted stimulus with trains of 1, 3, 2, 1, 3, 2 ON flashes and then the same with OFF flashes. `altered` gives the number of frames
+    added to some scenes. Return also the kind and the first image of each scene."""
+    kinds, planned = [], []
+    for _ in range(2):
+        kinds += ["background"]
+        planned += [120]
+        for n in [1,3,2]*2:
+            kinds += ["flash", "gap"]*n + ["background"]
+            planned += [3, 2]*n + [60]
+    kinds, planned = np.array(kinds), np.array(planned)
+    is_off  = np.arange(len(kinds))>=len(kinds)//2
+    screen  = np.repeat(np.where((kinds=="flash")!=is_off, 255., 0.), planned)
+    first   = np.append(0, np.cumsum(planned)[:-1])
+    altered = {first[scene]+planned[scene]-1:change for scene, change in altered.items()}
+    return show(reM, "ommited_stimulus", screen, np.repeat(np.arange(4, 4+len(planned))%5, planned), altered, **kwargs) + (kinds, first)
+
+
+def test_osr_trials():
+    reM, phy_dict = make_record()
+    main_tp   = np.array(reM[0]["main_tp"])
+    n_flashes = [1,3,2]*4
+
+    reM_osr, marker, frame, kinds, scene = show_osr(reM, {})
+    first  = [i for i in range(len(kinds)) if kinds[i]=="flash" and kinds[i-1]=="background"]
+    last   = [i+2*n-1 for i, n in zip(first, n_flashes)] #The gap after the last flash
+    trials = detect_trials(save_and_load(reM_osr), "ommited_stimulus", marker)
+    assert trials["sample"].tolist()==main_tp[1500+scene[first]].tolist()
+    assert trials["sample_end"].tolist()==main_tp[1500+scene[last]].tolist()
+    assert trials["n_flashes"].tolist()==n_flashes and trials["polarity"].tolist()==[1]*6+[-1]*6
+    assert trials["repeat"].tolist()==[1,1,1,2,2,2]*2
+    assert trials["valid"].all() and not trials[["shift","repeated","dropped"]].to_numpy().any()
+
+    #A longer interval, a shorter gap between flashes, a longer flash, and a longer gap after the last flash
+    altered = {first[1]-1:2, first[4]+1:-1, first[7]+2:3, last[9]:1}
+    reM_osr, marker, frame, kinds, scene = show_osr(reM, altered)
+    trials = detect_trials(reM_osr, "ommited_stimulus", marker)
+    assert trials["sample"].tolist()==main_tp[frame[scene[first]]].tolist()
+    assert trials["sample_end"].tolist()==main_tp[frame[scene[last]]].tolist()
+    assert trials["shift"].tolist()==[0,2,2,2,2,1,1,1,4,4,5,5]
+    assert trials["valid"].tolist()==[1,1,1,1,0,1,1,0,1,1,1,1]
+    assert trials["dropped"].tolist()==[0]*4+[1]+[0]*7 and trials["repeated"].tolist()==[0]*7+[3]+[0]*4
+
+    #If the synchronisation put the stimulus in a wrong place, only the shift is different: the start is read on the barcode
+    for stored in [1500+5, 1500+130, 1500-62]:
+        moved = detect_trials(show_osr(reM, altered, stored=stored)[0], "ommited_stimulus", marker)
+        assert moved["shift"].tolist()==(trials["shift"]+1500-stored).tolist() and moved.drop(columns="shift").equals(trials.drop(columns="shift"))
+
+    #A level that was not read well does not change the trials, but a marker that does not follow the stimulus is not accepted
+    signals = np.array(reM_osr[0]["signals"])
+    signals[1560] = (signals[1560]+2)%5
+    for signals, accepted in [(signals, True), (np.where(np.arange(6000)<1600, signals, 0), False), (np.zeros(6000, dtype=int), False)]:
+        reM_bad = RecordMaster([(reM[0]["main_tp"], DataChunk(signals, idx=0, group="sync"))])
+        reM_bad["ommited_stimulus"] = reM_osr[0]._data_dict["ommited_stimulus"][0]
+        try:
+            assert detect_trials(reM_bad, "ommited_stimulus", marker).equals(trials) and accepted
+        except ValueError:
+            assert not accepted
+
+
+def add_one_spike_per_trial(reM_stim, phy_dict, sample):
+    """The cluster 2 fires once in each trial, and the cluster 5 never during the stimulus."""
+    n = len(sample)
+    phy_dict = {**phy_dict, "spike_times":np.append(np.sort(sample), 40)[:,None], "spike_clusters":np.append(np.full(n, 2), 5),
+                "spike_templates":np.append(np.full(n, 2), 5)[:,None], "amplitudes":np.ones((n+1,1), dtype=np.float32)}
+    add_spikes(reM_stim, phy_dict, GOOD, {"record_id":"test"})
+
+
+def test_chirp_trials():
+    reM, phy_dict = make_record()
+    main_tp = np.array(reM[0]["main_tp"])
+    #Four repeats of 60 frames of background, 100 of sweep and 40 of background, where the marker has one step per image change
+    change  = np.tile(np.append(np.append(1, np.zeros(59, dtype=int)), np.append(np.ones(101, dtype=int), np.zeros(39, dtype=int))), 4)
+    screen  = np.cumsum(change).astype(float)
+    altered = {200+80:3,                               #In the second repeat an image stays for 3 frames more
+               400+80:1, 400+81:-1,                    #In the third one an image is replaced by the one before
+               **{600+i:1 for i in range(70, 110, 2)}, #In the fourth one the computer is too slow for 40 frames
+               **{601+i:-1 for i in range(70, 110, 2)}}
+    reM_am, marker, frame = show(reM, "chirp_am", screen, np.cumsum(change)%5, altered, n_repeat=4)
+    trials = detect_trials(reM_am, "chirp_am", marker)
+    assert trials["sample"].tolist()==main_tp[frame[[0,200,400,600]]].tolist() and trials["sample_end"].tolist()==main_tp[frame[[200,400,600,800]]].tolist()
+    assert trials["shift"].tolist()==[0,0,3,3] and trials["repeat"].tolist()==[1,2,3,4]
+    assert trials["repeated"].tolist()==[0,3,1,20] and trials["dropped"].tolist()==[0,0,1,20] and trials["valid"].tolist()==[1,0,1,0]
+
+    #The cell fires when the image 150 of each repeat comes
+    add_one_spike_per_trial(reM_am, phy_dict, main_tp[frame[[150,350,550,750]]]+100)
+    before = get_stim_spike_counts(reM_am, "chirp_am")["spike_counts"]
+    assert np.flatnonzero(before[:,0]).tolist()==[150,353,553,753]
+    add_events(reM_am, TRIALS["chirp_am"], trials)
+    after = get_stim_spike_counts(save_and_load(reM_am), "chirp_am")
+    assert np.array_equal(after["stim_inten"], np.append(screen[:200], screen[400:600]))
+    assert after["spike_counts"].shape==(400,2) and np.flatnonzero(after["spike_counts"][:,0]).tolist()==[150,350]
+
+
+def test_gratings_trials():
+    reM, phy_dict = make_record()
+    main_tp = np.array(reM[0]["main_tp"])
+    #Two repeats of 8 gratings of 40 frames, each followed by 10 frames of gray. The marker has one step per grating and one per gray.
+    kinds   = [(53., d, f) for d in (0., 90.) for f in (2.5, 5.)] + [(347., d, f) for d in (0., 90.) for f in (.4, .8)]
+    screen  = np.concatenate([np.repeat([k, (0, 0, 0)], [40, 10], axis=0) for k in kinds*2])
+    levels  = np.repeat(np.arange(32)%5, [40, 10]*16)
+    altered = {99:1, 100:-1, #The first image of the third grating is replaced by gray
+               210:3}        #An image of the fifth one stays for 3 frames more
+    reM_gr, marker, frame = show(reM, "moving_gratings", screen, levels, altered)
+    trials = detect_trials(reM_gr, "moving_gratings", marker)
+    begin  = np.arange(16)*50
+    assert trials["sample"].tolist()==main_tp[frame[begin]].tolist() and trials["sample_end"].tolist()==main_tp[frame[begin+40]].tolist()
+    assert [tuple(k) for k in trials[["period","direction","frequency"]].to_numpy()]==kinds*2 and trials["repeat"].tolist()==[1]*8+[2]*8
+    assert trials["shift"].tolist()==[0,0,1,0,0]+[3]*11
+    assert trials["dropped"].tolist()==[0,0,1]+[0]*13 and trials["repeated"].tolist()==[0]*4+[3]+[0]*11
+    assert trials["valid"].tolist()==[1]*4+[0]+[1]*11
+
+    #The marker is the same every 5 gratings: only the barcode tells that the stimulus is in the wrong place
+    moved = detect_trials(show(reM, "moving_gratings", screen, levels, altered, stored=1500+250)[0], "moving_gratings", marker)
+    assert moved["shift"].tolist()==(trials["shift"]-250).tolist() and moved.drop(columns="shift").equals(trials.drop(columns="shift"))
+
+    #The cell fires 10 frames after the start of each grating. All the gratings are used.
+    add_one_spike_per_trial(reM_gr, phy_dict, trials["sample"].to_numpy()+10*500+100)
+    add_events(reM_gr, TRIALS["moving_gratings"], trials)
+    reM_gr = save_and_load(reM_gr)
+    after  = get_stim_spike_counts(reM_gr, "moving_gratings")
+    assert np.array_equal(after["stim_inten"], screen) and np.flatnonzero(after["spike_counts"][:,0]).tolist()==(begin+10).tolist()
+    assert get_events(reM_gr, "gratings_trials")["frequency"].tolist()==[k[2] for i, k in enumerate(kinds*2) if i!=4]
+
+
+def test_osr_responses():
+    reM, phy_dict = make_record()
+    reM_osr, marker = show_osr(reM, {10:2, 13:1})[:2] #10 is a gap between flashes, 13 an interval
+    trials = detect_trials(reM_osr, "ommited_stimulus", marker)
+    assert trials["valid"].tolist().count(0)==1
+    #The cell fires 100 samples after the start of the last flash, and twice in the tenth frame after it
+    end   = trials["sample_end"].to_numpy()
+    times = np.sort(np.concatenate([end-3*500+100, end+9*500, end+9*500+250]))
+    n     = len(times)
+    phy_dict.update(spike_times=np.append(times, 40)[:,None], spike_clusters=np.append(np.full(n, 2), 5), spike_templates=np.append(np.full(n, 2), 5)[:,None],
+                    amplitudes=np.ones((n+1,1), dtype=np.float32))
+    add_spikes(reM_osr, phy_dict, GOOD, {"record_id":"test"})
+    add_events(reM_osr, "osr_trials", trials)
+    reM_osr   = save_and_load(reM_osr)
+    responses = get_osr_responses(reM_osr, 2)
+    assert sorted(responses)==[(1,-1),(1,1),(2,-1),(2,1),(3,-1),(3,1)]
+    for (n_flashes, polarity), resp in responses.items():
+        good = trials[(trials["n_flashes"]==n_flashes) & (trials["polarity"]==polarity) & (trials["valid"]==1)]
+        assert resp["counts"].shape==(len(good), 20+5*n_flashes-2+40)
+        assert np.allclose(np.array(resp["raster"]), np.array([-1400, 4500, 4750])/30000)
+        expected = np.zeros(resp["counts"].shape[1])
+        expected[[-43,-31]] = [1,2]
+        assert np.all(resp["counts"]==expected)
+        assert np.allclose(resp["time"][[-40,-1]], np.array([.5,39.5])*500/30000)
+    axes = plot_osr(reM_osr, 2)
+    plt.gcf().canvas.draw()
+    late = np.sum((trials["shift"]!=0) & (trials["valid"]==1))
+    assert len(axes)==3 and axes[0].get_title()=="OSR, 11 trains, 1 discarded, "+str(late)+" realigned to the frames shown"
+    assert [t.get_text() for ax in axes for t in ax.texts if t.get_text().startswith("n=")]==["n=1"]
+    plot_osr(reM_osr, 5) #A cell without spikes in the stimulus
+    plt.gcf().canvas.draw()
+    plt.close("all")
+
+
+def test_waveforms():
+    reM, phy_dict = make_record()
+    rng   = np.random.default_rng(1)
+    waves = [[rng.random((n,82)) for n in (30,40)], [rng.random((n,82)) for n in (50,1)]]
+    add_waveforms(reM, GOOD, waves, ["before", "after"], np.arange(82)/30-41/30, unit="microvolt")
+    reM = save_and_load(reM)
+    for cluster, cell in zip(GOOD, waves):
+        time, found = get_waveforms(reM, cluster)
+        assert list(found)==["before", "after"] and np.allclose(time, np.arange(82)/30-41/30)
+        for (mean, std, n), w in zip(found.values(), cell):
+            assert n==len(w) and np.allclose(mean, w.mean(axis=0), atol=1e-6) and np.allclose(std, w.std(axis=0), atol=1e-6)
+    plot_waveforms(reM, 5)
+    plt.close("all")
 
 
 if __name__=="__main__":

@@ -1,5 +1,5 @@
 """
-Make reM_simulated_ephy.h5, the record used in the README to show how to pipe single spikes, saccades and blinks.
+Make reM_simulated_ephy.h5, the record used in the README to show how to pipe single spikes, saccades, blinks and trials.
 It has the streams of a real in vivo record, but everything is simulated: the movements of the pupil, the spike templates
 and the responses of the three cells are invented. Run it from the root of the repository:
 
@@ -10,15 +10,15 @@ from pathlib import Path
 import numpy as np
 
 from theonerig.core import DataChunk, RecordMaster, export_record
-from theonerig.events import add_events, add_spikes, detect_blinks, detect_saccades
+from theonerig.events import add_events, add_spikes, detect_blinks, detect_saccades, detect_trials
 from theonerig.utils import spike_to_dataChunk
 
 rng = np.random.default_rng(1)
 
 #One row per frame of the screen, at 60Hz. All the times are in samples, 30000 per second.
-n_frame = 22800
+n_frame = 30000
 main_tp = 1200+500*np.arange(n_frame)
-reM     = RecordMaster([(DataChunk(main_tp, idx=0, group="sync"), DataChunk(np.zeros(n_frame, dtype=int), idx=0, group="sync"))])
+signals = np.zeros(n_frame, dtype=int) #Marker read by the photodiode, here only during the omitted stimulus
 
 #Stimuli: 3 minutes of checkerboard, then 10 repeats of the chirp (dark, bright, dark, and an increasing contrast)
 checkerboard = DataChunk(rng.choice(np.array([0,255], dtype=np.uint8), (10800,12,16)), idx=600, group="stim")
@@ -27,7 +27,24 @@ sine     = 127+np.arange(600)/600*127*np.sin(2*np.pi*1.5*np.arange(600)/60)
 chirp_am = np.concatenate([np.repeat([0,255,0], 120), np.round(sine), np.repeat(127, 60)])
 chirp_am = DataChunk(np.tile(chirp_am, 10), idx=12000, group="stim")
 chirp_am.attrs.update(name="chirp_am", md5="simulated", n_repeat=10, tSteadyON_s=2., tSteadyOFF_s=2., contrast_frequency=1.5)
-reM["checkerboard"], reM["chirp_am"] = checkerboard, chirp_am
+
+#Then the omitted stimulus: 10 times the trains of 1, 2, 5 and 10 flashes, ON in a dark background and after that OFF in a bright
+#one. The marker changes at each scene, which is a flash, a gap, or the background between two trains.
+scene  = np.array([0]+[255,0]*180+[255]+[0,255]*180, dtype=np.uint8)
+level  = np.arange(len(scene))%5
+frames = np.array(([120]+[f for n in [1,2,5,10] for f in [3,2]*(n-1)+[3,62]]*10)*2) #Number of frames of each scene
+shown  = frames.copy()
+shown[433] += 2 #The screen holds the background after the 8th OFF train for 2 frames more: all that follows is late
+shown[444] += 1 #The third flash of the 11th OFF train is too long
+ommited_stimulus = DataChunk(np.repeat(scene, frames), idx=22900, group="stim") #The sequence stored is the planned one
+ommited_stimulus.attrs.update(name="ommited_stimulus", md5="simulated", refresh_rate=60, first_frame_id=24)
+barcode = rng.integers(0, 5, 24) #Shown before the stimulus
+signals[22900-24:22900]         = barcode
+signals[ommited_stimulus.slice] = np.repeat(level, shown)[:len(ommited_stimulus)]
+
+reM = RecordMaster([(DataChunk(main_tp, idx=0, group="sync"), DataChunk(signals, idx=0, group="sync"))])
+reM["checkerboard"], reM["chirp_am"], reM["ommited_stimulus"] = checkerboard, chirp_am, ommited_stimulus
+add_events(reM, "osr_trials", detect_trials(reM, "ommited_stimulus", np.append(barcode, np.repeat(level, frames))))
 
 #Ellipses of the pupil (center, axes and angle) in a camera at 30 frames per second. The eye jumps in a saccade, and the pupil is
 #not found (0) in a blink, in which the eye can close several times. The last three blinks come too close to another one.
@@ -57,6 +74,7 @@ reM["eye_tracking"] = DataChunk(eye_tracking, idx=0, group="data")
 light = np.zeros((n_frame,12,16))
 light[checkerboard.slice] = checkerboard/127.5-1
 light[chirp_am.slice]     = chirp_am[:,None,None]/127.5-1
+light[ommited_stimulus.slice] = np.repeat(scene, shown)[:len(ommited_stimulus),None,None]/127.5-1
 lag    = np.arange(16)
 kernel = np.exp(-(lag-4)**2/3)-.6*np.exp(-(lag-8)**2/8)
 y, x   = np.mgrid[:12,:16]

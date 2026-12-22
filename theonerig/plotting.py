@@ -6,7 +6,7 @@ __all__ = ['DEFAULT_COLORS', 'plot_2d_fit', 'plot_tSTA_fit', 'plot_chirpam_fit',
            'plot_spike_amplitudes','plot_spike_amplitudes_kilo', 'plot_calcium_trace', 'plot_stim_epochs_to_ephy', 'plot_stim_epochs_to_calcium',
            'plot_cell_spatial', 'plot_stim_recap_table', 'plot_composed_A_masks', 'plot_sta_positions', 'plot_2d_sta',
            'plot_dome_flat', 'plot_dome_checker', 'plot_omitted_response', 'plot_sta_pixelcorr', 'plot_svd',
-           'plot_nonlin', 'plot_crosscorr_spikes_behav', 'plot_eye_events', 'configure_pyplot_recap', 'plot_recap_vivo_ephy',"plot_recap_vivo_ephy_kilo",
+           'plot_nonlin', 'plot_crosscorr_spikes_behav', 'plot_eye_events', 'plot_osr', 'plot_waveforms', 'configure_pyplot_recap', 'plot_recap_vivo_ephy',"plot_recap_vivo_ephy_kilo",
            'plot_recap_from_reM',
            'plot_recap_vivo_calcium', 'plot_recap_vitro_ephy', 'plot_recap_vivo_ephy_dome',
            'plot_recap_vivo_ephy_corr_behav', 'plot_recap_wholeField', 'plot_recap_wholeField_dome',
@@ -1361,6 +1361,109 @@ def plot_eye_events(reM, cluster, window=.5, bin_s=.02, gs=None):
     return axes
 
 # Cell
+def plot_osr(reM, cluster, gs=None):
+    """
+    Plot the responses of a cell to the flash trains of the omitted stimulus, from its single spikes. There is a row for each number
+    of flashes, aligned to the end of the last flash and starting 20 frames before the first one. In the lower half of a row are
+    the trains of ON flashes in a black background, in the upper half the ones of OFF flashes in a white background, with a line per
+    train. The mean firing rate in each frame and its standard error are drawn above, in red for the ON flashes and in blue for the
+    OFF ones. The two strips are the screen, and the dashed box is where the next flash would have been.
+    The trains to discard are left out (see events.detect_trials). In that case the number of trains left is written.
+
+    params:
+        - reM: RecordMaster with the streams of events.add_spikes and the events "osr_trials"
+        - cluster: Cluster id of the cell
+        - gs: gridspec.GridSpec of a matplotlib figure. If None, a new figure is created.
+
+    return:
+        - The list of axis of the plot, one per row
+    """
+    responses = get_osr_responses(reM, cluster)
+    trials    = get_events(reM, "osr_trials", valid_only=False)
+    lengths   = sorted(trials["n_flashes"].unique())
+    if gs is None:
+        fig = plt.figure(figsize=(8.267717*2,11.69291*2*len(lengths)/11)) #A4 values in inches *2 for the 11 rows of the lab stimulus
+        gs  = gridspec.GridSpec(1, 1)[0]
+    else:
+        fig = plt.gcf()
+    frame     = np.median(np.diff(reM["main_tp"][0])) / reM["spike_times"][0].attrs["sampling_rate"]
+    rates     = {}
+    for key, resp in responses.items():
+        n = len(resp["counts"])
+        rates[key] = (resp["counts"].mean(axis=0)/frame, resp["counts"].std(axis=0, ddof=min(1, n-1))/np.sqrt(n)/frame)
+    top     = max(1, *[np.max(mean+sem) for mean, sem in rates.values()])
+    n_train = trials["repeat"].max() #Lines in half a row
+    grid    = gridspec.GridSpecFromSubplotSpec(len(lengths), 1, subplot_spec=gs, hspace=.18)
+    axes    = []
+    for i, n_flashes in enumerate(lengths):
+        ax = fig.add_subplot(grid[i])
+        ax.axhline(n_train, color="black", linewidth=.8, linestyle=":")
+        ax.axvline(0, color="black", linewidth=.8, linestyle=":")
+        rate_ax = ax.twinx()
+        for polarity, color, background, y_strip in [(1, "red", "black", -2.2), (-1, "blue", "white", 2*n_train+.4)]:
+            stop  = 40*frame
+            start = -(5*n_flashes-2+20)*frame
+            flash = "white" if background=="black" else "black"
+            ax.broken_barh([(start, stop-start)], (y_strip, 1.8), facecolor=background, edgecolor="grey", linewidth=.6)
+            ax.broken_barh([(-(5*k+3)*frame, 3*frame) for k in range(n_flashes)], (y_strip, 1.8), facecolor=flash)
+            ax.broken_barh([(2*frame, 3*frame)], (y_strip+.25, 1.3), facecolor="none", edgecolor=flash, linewidth=.8, linestyle=(0,(2,1.5)))
+            if (n_flashes, polarity) not in responses:
+                continue
+            resp      = responses[n_flashes, polarity]
+            mean, sem = rates[n_flashes, polarity]
+            ax.eventplot(resp["raster"], colors="#787878", linelengths=.85, linewidths=1,
+                         lineoffsets=np.arange(len(resp["raster"]))+.5+(n_train if polarity==-1 else 0))
+            rate_ax.fill_between(resp["time"], mean-sem, mean+sem, color=color, alpha=.18, linewidth=0)
+            rate_ax.plot(resp["time"], mean, color=color, linewidth=1.8)
+            if len(resp["raster"])<n_train:
+                ax.text(-.03, n_train*(.5 if polarity==1 else 1.5), "n="+str(len(resp["raster"])), color=color, fontsize=12,
+                        ha="right", va="center", transform=ax.get_yaxis_transform())
+        limits = np.array([-2.6, 2*n_train+2.6])
+        ax.set(xlim=(-1.55,2/3), ylim=limits, yticks=[], xticks=np.arange(-1.5,.51,.25),
+               xticklabels=["%g"%t for t in np.arange(-1.5,.51,.25)])
+        rate_ax.set(ylim=limits*top/(2*n_train), yticks=[t for t in rate_ax.yaxis.get_major_locator().tick_values(0, top) if 0<=t<=top])
+        ax.set_ylabel(str(n_flashes)+(" pulse" if i==0 else ""), fontweight="bold", fontsize=14)
+        ax.tick_params(labelbottom=i==len(lengths)-1, labelsize=12)
+        rate_ax.tick_params(labelsize=11)
+        for a in [ax, rate_ax]:
+            a.spines["top"].set_visible(False)
+            a.spines["left"].set_visible(False)
+        if i==0:
+            ax.text(-1.5, 1.5*n_train, "OFF pulses in white background", color="blue", fontsize=14, va="center")
+            ax.text(-1.5, .5*n_train, "ON pulses in black background", color="red", fontsize=14, va="center")
+            rate_ax.set_ylabel("firing rate (Hz)", fontsize=12)
+            late, discarded = int(np.sum((trials["shift"]!=0) & (trials["valid"]==1))), int(np.sum(trials["valid"]==0))
+            ax.set_title("OSR, "+str(len(trials)-discarded)+" trains"+(", "+str(discarded)+" discarded" if discarded else "")+
+                         (", "+str(late)+" realigned to the frames shown" if late else ""))
+        axes.append(ax)
+    ax.set_xlabel("time from the end of the last pulse (s)", fontsize=14)
+    return axes
+
+# Cell
+def plot_waveforms(reM, cluster, ax=None):
+    """
+    Plot the raw waveform of a cell in each of the records sorted together: mean and standard deviation of the spikes.
+
+    params:
+        - reM: RecordMaster with the stream of events.add_waveforms
+        - cluster: Cluster id of the cell
+        - ax: The axis for the plot. If None, a new plot is created
+
+    return:
+        - The axis of the plot
+    """
+    if ax is None:
+        fig, ax = plt.subplots()
+    time, waveforms = get_waveforms(reM, cluster)
+    for (label, (mean, std, n_spikes)), color in zip(waveforms.items(), ["slategray", "lightcoral", *DEFAULT_COLORS]):
+        ax.fill_between(time, mean-std, mean+std, color=color, alpha=.25, linewidth=0)
+        ax.plot(time, mean, color=color, linewidth=2, label=label)
+    ax.set_title("Raw waveform (µV)")
+    ax.set_xlabel("ms", fontsize=12)
+    ax.legend(loc="upper right", fontsize=11, frameon=False, handlelength=1, borderaxespad=0)
+    return ax
+
+# Cell
 def configure_pyplot_recap(small_size=14, medium_size=18, bigger_size=24):
     """
     Set the fontsize and other style of matplotlib and seaborn for the recap plots.
@@ -1527,7 +1630,7 @@ def plot_recap_vivo_ephy(title_dict, reM, phy_dict, cluster_ids, df_stim, cell_d
 def plot_recap_vivo_ephy_kilo(title_dict, reM, phy_dict, cluster_ids, df_stim, cell_db_ids=None,
                          checkerboard=None, fullfield_fl=None, fl_bars=None, chirp_am=None,
                          chirp_fm=None, moving_gratings=None, water=None,
-                         export_path="./recap_plot.pdf", eye_events=False):
+                         export_path="./recap_plot.pdf", eye_events=False, osr=False, waveforms=False):
     
     """
     Plot the recap pdf of in vivo electrophy records for spike sorting run with Kilosort2.
@@ -1549,6 +1652,9 @@ def plot_recap_vivo_ephy_kilo(title_dict, reM, phy_dict, cluster_ids, df_stim, c
         - export_path: The path for a pdf file to be exported. If None, the plot is displayed.
         - eye_events: Flag to plot the responses to the saccades and blinks saved in reM (see the module events). They take
             the place of the flickering bars.
+        - osr: Flag to plot the responses to the omitted stimulus, from the trials saved in reM (see events.detect_trials). They
+            take the right half of a page twice as wide.
+        - waveforms: Flag to plot the raw waveforms saved in reM (see events.add_waveforms), next to the autocorrelogram.
     """
     print("Generating the recap plot")
     configure_pyplot_recap()
@@ -1601,14 +1707,15 @@ def plot_recap_vivo_ephy_kilo(title_dict, reM, phy_dict, cluster_ids, df_stim, c
         for cluster, cell_id in zip(cluster_ids, cell_db_ids):
             reM_cell_idx = reM["S_matrix"][0].attrs["cell_map"][cell_idx_cast(cluster)]#np.where(cluster==cluster_ids)[0][0]
 
-            fig = plt.figure(figsize=(8.267717*2,11.69291*2)) #A4 values in inches *2
+            fig = plt.figure(figsize=(8.267717*(4 if osr else 2),11.69291*2)) #A4 values in inches *2, or two pages side by side
             suptitle = " - ".join([str(record_id), "Cluster n°"+str(cluster), cond, date, record_name, project])
             plt.suptitle(suptitle)
 
             mask_cluster        = phy_dict["spike_clusters"]==cluster
             cluster_composition = np.unique(phy_dict["spike_templates"][mask_cluster])
 
-            gs = gridspec.GridSpec(28, 20, left=0.05, right=.95, top=.92, bottom=.05, wspace=0.00, hspace=0.00)
+            left, right = (.025, .475) if osr else (.05, .95)
+            gs = gridspec.GridSpec(28, 20, left=left, right=right, top=.92, bottom=.05, wspace=0.00, hspace=0.00)
 
             #Template on electrodes
             cell_loc_ax = fig.add_subplot(gs[0:4,0:2])
@@ -1619,8 +1726,12 @@ def plot_recap_vivo_ephy_kilo(title_dict, reM, phy_dict, cluster_ids, df_stim, c
             plot_autocorrelogram(cluster, phy_dict["spike_times"], phy_dict["spike_clusters"],
                                  bin_ms=.001, sampling_rate=30000, tails=30, ax=autocorr_ax)
 
+            #Raw waveforms in the records sorted together
+            if waveforms:
+                plot_waveforms(reM, cluster, ax=fig.add_subplot(gs[0:4,8:11]))
+
             #Spike amplitude across time
-            sp_amp_ax = fig.add_subplot(gs[0:4,8:])
+            sp_amp_ax = fig.add_subplot(gs[0:4,12:] if waveforms else gs[0:4,8:])
             plot_spike_amplitudes_kilo(reM, cluster, phy_dict["spike_templates"], phy_dict["spike_clusters"],
                                   phy_dict["spike_times"], phy_dict["amplitudes"], ax=sp_amp_ax)
             #plot_stim_epochs_to_ephy(reM, y_pos=0.2, ax=sp_amp_ax)
@@ -1674,6 +1785,10 @@ def plot_recap_vivo_ephy_kilo(title_dict, reM, phy_dict, cluster_ids, df_stim, c
                 ds_ax = fig.add_subplot(gs[21:,13:], projection="polar")
                 plot_ds_wheel(moving_gratings, cell_idx=reM_cell_idx, ax=ds_ax)
 
+            #Omitted stimulus
+            if osr:
+                plot_osr(reM, cluster, gs=gridspec.GridSpec(1, 1, left=.535, right=.965, top=.92, bottom=.05)[0])
+
             pp.savefig()
             plt.close()
 
@@ -1687,7 +1802,7 @@ def plot_recap_vivo_ephy_kilo(title_dict, reM, phy_dict, cluster_ids, df_stim, c
 def plot_recap_from_reM(reM, export_path="./recap_plot.pdf", cluster_ids=None):
     """
     Plot the recap pdf of an in vivo electrophy record using only its RecordMaster. All the responses are computed from the single
-    spikes, and the saccades and blinks are added if the RecordMaster has them.
+    spikes. The saccades and blinks, the omitted stimulus and the raw waveforms are added if the RecordMaster has them.
 
     params:
         - reM: RecordMaster with the streams of events.add_spikes
@@ -1695,9 +1810,16 @@ def plot_recap_from_reM(reM, export_path="./recap_plot.pdf", cluster_ids=None):
         - cluster_ids: A list of the cluster ids to plot. If None, all the good clusters.
     """
     phy_dict = get_phy_dict(reM)
+    df_stim  = stim_recap_df(reM)
+    for stim_name, name in TRIALS.items():
+        if name in reM[0].keys():
+            trials = get_events(reM, name, valid_only=False)
+            df_stim.loc[df_stim["stimulus"]==stim_name, "trials to use"]    = str(trials["valid"].sum())+" of "+str(len(trials))
+            df_stim.loc[df_stim["stimulus"]==stim_name, "trials realigned"] = str(np.sum(trials["shift"]!=0))
     plot_recap_vivo_ephy_kilo(title_dict=reM["spike_times"][0].attrs["title_dict"], reM=reM, phy_dict=phy_dict,
-                              cluster_ids=phy_dict["good_clusters"] if cluster_ids is None else cluster_ids, df_stim=stim_recap_df(reM),
+                              cluster_ids=phy_dict["good_clusters"] if cluster_ids is None else cluster_ids, df_stim=df_stim.fillna(""),
                               export_path=export_path, eye_events=any(name in reM[0].keys() for name in ["saccades", "blinks"]),
+                              osr="osr_trials" in reM[0].keys(), waveforms="raw_waveforms" in reM[0].keys(),
                               **get_spike_responses(reM))
 
 # Cell
